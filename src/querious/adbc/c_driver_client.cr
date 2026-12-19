@@ -69,6 +69,38 @@ module Querious
         EndOfStream.new
       end
 
+      def each_batch(& : Columnar::RecordBatch ->) : Nil
+        return if @closed.get
+        begin
+          unless @eof
+            loop do
+              batch = begin
+                Columnar::CDataInterface.import_stream_next(pointerof(@c_stream), @schema, @pool)
+              rescue ex
+                close
+                raise AdbcError.from_exception(ex)
+              end
+              break unless batch
+              yield batch
+            end
+            @eof = true
+          end
+        ensure
+          close
+        end
+      end
+
+      def collect_batches : Array(Columnar::RecordBatch)
+        batches = [] of Columnar::RecordBatch
+        begin
+          each_batch { |b| batches << b }
+          batches
+        rescue ex
+          batches.each(&.release)
+          raise ex
+        end
+      end
+
       def close : Nil
         return if @closed.swap(true)
         Columnar::CDataInterface.release_stream(pointerof(@c_stream))

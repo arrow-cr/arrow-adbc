@@ -155,6 +155,61 @@ module Querious
         EndOfStream.new
       end
 
+      def each_batch(& : Columnar::RecordBatch ->) : Nil
+        return if @closed
+        begin
+          while @index < @batches.size
+            b = @batches[@index]
+            @index += 1
+            yield b
+          end
+        ensure
+          close
+        end
+      end
+
+      def collect_batches : Array(Columnar::RecordBatch)
+        return [] of Columnar::RecordBatch if @closed
+        drain_remaining_batches
+      end
+
+      # Exports all remaining unconsumed batches directly to an Arrow C Stream
+      # via `CDataInterface.export_stream` and closes this stream deterministically.
+      protected def export_to_c_stream(pool : Columnar::MemoryPool) : Columnar::ArrowCABI::ArrowArrayStream
+        if @closed || @index >= @batches.size
+          close
+          return Columnar::CDataInterface.export_stream(@schema, [] of Columnar::RecordBatch, pool)
+        end
+
+        batches = @index == 0 ? @batches : @batches[@index..]
+        begin
+          Columnar::CDataInterface.export_stream(@schema, batches, pool)
+        ensure
+          close
+        end
+      end
+
+      # Transfers ownership of all remaining unconsumed batches to the caller and
+      # marks this stream closed without releasing the transferred batches.
+      protected def drain_remaining_batches : Array(Columnar::RecordBatch)
+        return [] of Columnar::RecordBatch if @closed
+        @closed = true
+        remaining = if @index == 0
+                      out = @batches
+                      @batches = [] of Columnar::RecordBatch
+                      out
+                    elsif @index < @batches.size
+                      out = @batches[@index..]
+                      @batches.clear
+                      out
+                    else
+                      @batches.clear
+                      [] of Columnar::RecordBatch
+                    end
+        @index = 0
+        remaining
+      end
+
       def close : Nil
         return if @closed
         @closed = true
@@ -534,6 +589,8 @@ module Querious
       end
 
       def count_placeholders(sql : String) : Int32
+        return 0 if !sql.byte_index('?'.ord.to_u8) && !sql.byte_index('$'.ord.to_u8)
+
         max_pos = 0
         q_count = 0
         in_single = false

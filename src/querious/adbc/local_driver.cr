@@ -11,32 +11,56 @@ module Querious
     module StreamBridge
       extend self
 
+      private class StreamCloserState
+        getter stream : Querious::RecordBatchStream
+        property orig_release : Proc(Columnar::ArrowCABI::ArrowArrayStream*, Nil)
+        @closed = Atomic(Bool).new(false)
+
+        def initialize(@stream : Querious::RecordBatchStream)
+          @orig_release = Proc(Columnar::ArrowCABI::ArrowArrayStream*, Nil).new(Pointer(Void).null, Pointer(Void).null)
+        end
+
+        @[AlwaysInline]
+        def closed? : Bool
+          @closed.get
+        end
+
+        def close_stream_once : Nil
+          unless @closed.swap(true)
+            @stream.close
+          end
+        end
+      end
+
       @@mutex = Mutex.new
-      @@closers = {} of UInt64 => {Querious::RecordBatchStream, Proc(Columnar::ArrowCABI::ArrowArrayStream*, Nil)}
+      @@closers = {} of UInt64 => StreamCloserState
 
       def export_record_batch_stream(
         stream : Querious::RecordBatchStream,
         pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
       ) : Columnar::ArrowCABI::ArrowArrayStream
+        # Fast path for in-memory batch streams: export remaining batches directly via
+        # CDataInterface.export_stream without closure allocation, mutex locking, or
+        # control-frame wrapping.
+        if stream.is_a?(ArrayRecordBatchStream)
+          return stream.export_to_c_stream(pool)
+        end
+
         schema = stream.schema
-        done = Atomic(Bool).new(false)
+        state = StreamCloserState.new(stream)
 
         producer = -> : Columnar::RecordBatch? do
-          return nil if done.get
+          return nil if state.closed?
           loop do
-            msg = stream.next_message
+            msg = state.stream.next_message
             case msg
             when Columnar::RecordBatch
               return msg
             when Querious::EndOfStream
-              unless done.swap(true)
-                stream.close
-              end
+              state.close_stream_once
               return nil
             when Querious::StreamError
-              unless done.swap(true)
-                stream.close
-              end
+              state.close_stream_once
               raise msg.exception
             else
               # Skip Watermark / CheckpointBarrier control frames.
@@ -46,9 +70,9 @@ module Querious
 
         c_stream = Columnar::CDataInterface.export_stream(schema, producer, pool)
         pin_id = c_stream.private_data.address
-        orig_release = c_stream.release
+        state.orig_release = c_stream.release
         @@mutex.synchronize do
-          @@closers[pin_id] = {stream, orig_release}
+          @@closers[pin_id] = state
         end
         c_stream.release = ->(st : Columnar::ArrowCABI::ArrowArrayStream*) {
           StreamBridge.release_wrapped_stream(st)
@@ -59,14 +83,14 @@ module Querious
       protected def release_wrapped_stream(st : Columnar::ArrowCABI::ArrowArrayStream*) : Void
         return if st.null? || st.value.private_data.null?
         pin_id = st.value.private_data.address
-        entry = @@mutex.synchronize { @@closers.delete(pin_id) }
-        if e = entry
-          stream, orig_release = e
+        state = @@mutex.synchronize { @@closers.delete(pin_id) }
+        if s = state
           begin
-            stream.close
+            s.close_stream_once
           rescue
             # Ensure C release always runs even if close raises.
           end
+          orig_release = s.orig_release
           orig_release.call(st) unless orig_release.pointer.null?
         end
       end
@@ -125,8 +149,8 @@ module Querious
       @session : Querious::Session?
       @owns_session : Bool
       @pool : Columnar::MemoryPool
-      @initialized = false
-      @closed = false
+      @initialized = Atomic(Bool).new(false)
+      @closed = Atomic(Bool).new(false)
       @ingested_tables = [] of {String, MemoryTable}
 
       def initialize(
@@ -154,7 +178,7 @@ module Querious
 
       def set_option(key : String, value : String) : Nil
         @mutex.synchronize do
-          raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Database is closed") if @closed
+          raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Database is closed") if @closed.get
           @options[key] = value
         end
       end
@@ -165,8 +189,8 @@ module Querious
 
       def init! : Nil
         @mutex.synchronize do
-          raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Database is closed") if @closed
-          return if @initialized
+          raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Database is closed") if @closed.get
+          return if @initialized.get
 
           if @session.nil?
             if uri = @options[Options::URI]?
@@ -185,7 +209,7 @@ module Querious
             end
           end
 
-          @initialized = true
+          @initialized.set(true)
         end
       end
 
@@ -229,12 +253,7 @@ module Querious
       end
 
       def close : Nil
-        already_closed = @mutex.synchronize do
-          return if @closed
-          @closed = true
-          false
-        end
-        return if already_closed
+        return if @closed.swap(true)
 
         if @owns_session
           if s = @session
@@ -260,12 +279,12 @@ module Querious
       end
 
       def closed? : Bool
-        @mutex.synchronize { @closed }
+        @closed.get
       end
 
       private def ensure_initialized! : Nil
-        init! unless @mutex.synchronize { @initialized }
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Database is closed") if closed?
+        init! unless @initialized.get
+        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Database is closed") if @closed.get
       end
     end
 
@@ -279,7 +298,7 @@ module Querious
       @read_only = false
       @current_catalog : String? = nil
       @current_db_schema : String? = nil
-      @closed = false
+      @closed = Atomic(Bool).new(false)
 
       def initialize(@database : LocalDatabase)
         @current_catalog = @database.session.default_catalog_name
@@ -465,15 +484,15 @@ module Querious
       end
 
       def close : Nil
-        @mutex.synchronize { @closed = true }
+        @closed.set(true)
       end
 
       def closed? : Bool
-        @mutex.synchronize { @closed }
+        @closed.get
       end
 
       private def ensure_open! : Nil
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Connection is closed") if closed? || @database.closed?
+        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Connection is closed") if @closed.get || @database.closed?
       end
 
       private def parse_bool_option(key : String, value : String) : Bool
@@ -499,7 +518,7 @@ module Querious
       @param_count = 0
       @bound_batch : Columnar::RecordBatch? = nil
       @bound_stream : Querious::RecordBatchStream? = nil
-      @closed = false
+      @closed = Atomic(Bool).new(false)
 
       def initialize(@connection : LocalConnection)
       end
@@ -613,30 +632,37 @@ module Querious
 
       def execute_query : ExecuteResult
         ensure_open!
-        target_table = @mutex.synchronize { @options[Options::INGEST_TARGET_TABLE]? }
-        sql = @mutex.synchronize { @sql_query }
+        target_table, sql, bound_batch, prepared_plan, param_count, prepared = @mutex.synchronize do
+          {
+            @options[Options::INGEST_TARGET_TABLE]?,
+            @sql_query,
+            @bound_batch.try(&.retain),
+            @prepared ? @prepared_plan : nil,
+            @param_count,
+            @prepared,
+          }
+        end
 
         if target_table && !target_table.empty? && sql.nil?
+          bound_batch.try(&.release)
           rows = execute_ingest(target_table)
           empty_schema = Columnar::Schema.new([] of Columnar::Field)
           return ExecuteResult.new(ArrayRecordBatchStream.single(empty_schema, nil), rows)
         end
 
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "No SQL query or ingest target set on statement") unless sql
+        unless sql
+          bound_batch.try(&.release)
+          raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "No SQL query or ingest target set on statement")
+        end
 
         sess = @connection.session
-        bound_batch = @mutex.synchronize { @bound_batch.try(&.retain) }
-        prepared_plan = @mutex.synchronize { @prepared ? @prepared_plan : nil }
 
         begin
           stream = if p = prepared_plan
                      sess.execute_stream(p)
                    elsif bb = bound_batch
-                     effective_sql = if SqlUtils.count_placeholders(sql) > 0
-                                       SqlUtils.substitute_parameters(sql, bb, 0)
-                                     else
-                                       sql
-                                     end
+                     has_placeholders = prepared ? (param_count > 0) : (SqlUtils.count_placeholders(sql) > 0)
+                     effective_sql = has_placeholders ? SqlUtils.substitute_parameters(sql, bb, 0) : sql
                      sess.execute_sql_stream(effective_sql)
                    else
                      sess.execute_sql_stream(sql)
@@ -658,12 +684,13 @@ module Querious
 
       def execute_update : Int64
         ensure_open!
-        target_table = @mutex.synchronize { @options[Options::INGEST_TARGET_TABLE]? }
+        target_table, sql = @mutex.synchronize do
+          {@options[Options::INGEST_TARGET_TABLE]?, @sql_query}
+        end
         if target_table && !target_table.empty?
           return execute_ingest(target_table)
         end
 
-        sql = @mutex.synchronize { @sql_query }
         raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "No SQL query or ingest target set on statement") unless sql
 
         res = execute_query
@@ -691,8 +718,7 @@ module Querious
         old_batch : Columnar::RecordBatch? = nil
         old_stream : Querious::RecordBatchStream? = nil
         @mutex.synchronize do
-          return if @closed
-          @closed = true
+          return if @closed.swap(true)
           old_batch = @bound_batch
           old_stream = @bound_stream
           @bound_batch = nil
@@ -705,7 +731,7 @@ module Querious
       end
 
       private def ensure_open! : Nil
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Statement is closed") if @mutex.synchronize { @closed } || @connection.closed?
+        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Statement is closed") if @closed.get || @connection.closed?
       end
 
       private def execute_ingest(target_table : String) : Int64
