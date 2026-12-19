@@ -1,0 +1,11 @@
+require "querious-columnar"
+require "querious-engine"
+require "querious-flight-sql"
+
+require "./querious/adbc/status"
+require "./querious/adbc/driver"
+require "./querious/adbc/local_driver"
+require "./querious/adbc/flight_sql_driver"
+require "./querious/adbc/c_abi"
+require "./querious/adbc/c_driver_client"
+require "./querious/adbc/table_provider"
