@@ -1,11 +1,10 @@
-require "querious-columnar"
-require "querious-engine"
+require "arrow-ffi"
 require "./status"
 require "./driver"
 require "./c_abi"
 
-module Querious
-  module Adbc
+module Arrow
+  module ADBC
     {% if flag?(:linux) %}
       @[Link("dl")]
     {% end %}
@@ -19,91 +18,52 @@ module Querious
       fun dlerror : LibC::Char*
     end
 
-    # Pull-based `Querious::RecordBatchStream` wrapping an owned Arrow C Stream
+    # Pull-based `Arrow::BatchStream` wrapping an owned Arrow C Stream
     # Interface `ArrowArrayStream`. Streams batches lazily via `CDataInterface`
     # and guarantees deterministic `release_stream` on completion or early close.
-    class ArrowCStreamReader < Querious::RecordBatchStream
-      getter schema : Columnar::Schema
+    class ArrowCStreamReader
+      include Arrow::BatchStream
 
-      @c_stream : Columnar::ArrowCABI::ArrowArrayStream
-      @pool : Columnar::MemoryPool
-      @wm_sent = false
+      getter schema : Arrow::Schema
+
+      @c_stream : Arrow::ArrowCABI::ArrowArrayStream
+      @pool : Arrow::MemoryPool
       @eof = false
       @closed = Atomic(Bool).new(false)
 
       def initialize(
-        c_stream : Columnar::ArrowCABI::ArrowArrayStream,
-        @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        c_stream : Arrow::ArrowCABI::ArrowArrayStream,
+        @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       )
         @c_stream = c_stream
         @schema = begin
-          Columnar::CDataInterface.import_stream_schema(pointerof(@c_stream))
+          Arrow::CDataInterface.import_stream_schema(pointerof(@c_stream))
         rescue ex
           close
-          raise AdbcError.from_exception(ex)
+          raise Error.from_exception(ex)
         end
       end
 
-      def next_message : StreamMessage
-        return EndOfStream.new if @closed.get
+      def next_batch : Arrow::RecordBatch?
+        return nil if @closed.get || @eof
 
-        unless @eof
-          begin
-            batch = Columnar::CDataInterface.import_stream_next(pointerof(@c_stream), @schema, @pool)
-            if batch
-              return batch
-            end
-            @eof = true
-          rescue ex
-            close
-            raise AdbcError.from_exception(ex)
-          end
-        end
-
-        unless @wm_sent
-          @wm_sent = true
-          return Watermark::MAX
-        end
-
-        close
-        EndOfStream.new
-      end
-
-      def each_batch(& : Columnar::RecordBatch ->) : Nil
-        return if @closed.get
         begin
-          unless @eof
-            loop do
-              batch = begin
-                Columnar::CDataInterface.import_stream_next(pointerof(@c_stream), @schema, @pool)
-              rescue ex
-                close
-                raise AdbcError.from_exception(ex)
-              end
-              break unless batch
-              yield batch
-            end
-            @eof = true
+          batch = Arrow::CDataInterface.import_stream_next(pointerof(@c_stream), @schema, @pool)
+          if batch
+            return batch
           end
-        ensure
+          @eof = true
           close
-        end
-      end
-
-      def collect_batches : Array(Columnar::RecordBatch)
-        batches = [] of Columnar::RecordBatch
-        begin
-          each_batch { |b| batches << b }
-          batches
+          nil
         rescue ex
-          batches.each(&.release)
-          raise ex
+          close
+          raise Error.from_exception(ex)
         end
       end
 
       def close : Nil
         return if @closed.swap(true)
-        Columnar::CDataInterface.release_stream(pointerof(@c_stream))
+        Arrow::CDataInterface.release_stream(pointerof(@c_stream))
       end
 
       def finalize : Nil
@@ -116,7 +76,7 @@ module Querious
     # `.dylib`/`.so` shared library or in-process via an `AdbcDriverInitFunc`.
     class CDriverClient < Driver
       getter version : Int32
-      getter pool : Columnar::MemoryPool
+      getter pool : Arrow::MemoryPool
 
       @driver : AdbcCABI::CAdbcDriver
       @dl_handle : Void*
@@ -130,13 +90,13 @@ module Querious
         library_path : String,
         entrypoint : String = "AdbcDriverInit",
         version : Int32 = ADBC_VERSION_1_1_0,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : CDriverClient
         handle = LibAdbcDL.dlopen(library_path, LibAdbcDL::RTLD_NOW)
         if handle.null?
           err_ptr = LibAdbcDL.dlerror
           msg = err_ptr.null? ? "unknown dlopen error" : String.new(err_ptr)
-          raise AdbcError.new(AdbcStatusCode::IO, "Failed to dlopen ADBC driver #{library_path.inspect}: #{msg}")
+          raise Error.new(StatusCode::IO, "Failed to dlopen ADBC driver #{library_path.inspect}: #{msg}")
         end
 
         sym = LibAdbcDL.dlsym(handle, entrypoint)
@@ -144,7 +104,7 @@ module Querious
           err_ptr = LibAdbcDL.dlerror
           msg = err_ptr.null? ? "symbol not found" : String.new(err_ptr)
           LibAdbcDL.dlclose(handle)
-          raise AdbcError.new(AdbcStatusCode::NOT_FOUND, "Symbol #{entrypoint.inspect} not found in #{library_path.inspect}: #{msg}")
+          raise Error.new(StatusCode::NOT_FOUND, "Symbol #{entrypoint.inspect} not found in #{library_path.inspect}: #{msg}")
         end
 
         init_fn = AdbcCABI::AdbcDriverInitFunc.new(sym, Pointer(Void).null)
@@ -160,7 +120,7 @@ module Querious
       def self.from_init_func(
         init_func : AdbcCABI::AdbcDriverInitFunc,
         version : Int32 = ADBC_VERSION_1_1_0,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         dl_handle : Void* = Pointer(Void).null,
       ) : CDriverClient
         driver = AdbcCABI::CAdbcDriver.new
@@ -168,7 +128,7 @@ module Querious
         status = init_func.call(version, pointerof(driver).as(Void*), pointerof(err))
 
         # Graceful fallback from 1.1.0 -> 1.0.0 if driver only implements 1.0.0.
-        if status == AdbcStatusCode::NOT_IMPLEMENTED.value && version == ADBC_VERSION_1_1_0
+        if status == StatusCode::NOT_IMPLEMENTED.value && version == ADBC_VERSION_1_1_0
           AdbcDriverBridge.release_c_error(pointerof(err))
           err = AdbcCABI::CAdbcError.new
           driver = AdbcCABI::CAdbcDriver.new
@@ -180,38 +140,58 @@ module Querious
         new(driver, version: version, pool: pool, dl_handle: dl_handle, owns_driver: true)
       end
 
-      # Convenience helper initializing Querious's own exported C ABI driver via `querious_adbc_driver_init`.
-      def self.querious_local(
+      # Initializes a `CDriverClient` targeting a driver registered on `AdbcDriverBridge`
+      # (defaults to the bridge's default driver, `"flight_sql"`).
+      def self.for_driver(
+        driver_name : String? = nil,
         version : Int32 = ADBC_VERSION_1_1_0,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : CDriverClient
-        init_fn = ->(v : Int32, raw : Void*, e : AdbcCABI::CAdbcError*) {
-          AdbcDriverBridge.init_local_driver(v, raw, e).value
-        }
-        from_init_func(init_fn, version: version, pool: pool)
+        driver = AdbcCABI::CAdbcDriver.new
+        err = AdbcCABI::CAdbcError.new
+        status = AdbcDriverBridge.init_driver(version, pointerof(driver).as(Void*), pointerof(err), driver_name: driver_name)
+        check_status!(status.value, pointerof(err), "AdbcDriverInit(#{driver_name || AdbcDriverBridge.default_driver_name})")
+        new(driver, version: version, pool: pool, dl_handle: Pointer(Void).null, owns_driver: true)
+      end
+
+      # Convenience helper initializing the built-in Flight SQL driver through the C ABI bridge.
+      def self.flight_sql(
+        version : Int32 = ADBC_VERSION_1_1_0,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : CDriverClient
+        driver = AdbcCABI::CAdbcDriver.new
+        err = AdbcCABI::CAdbcError.new
+        status = AdbcDriverBridge.init_flight_sql_driver(version, pointerof(driver).as(Void*), pointerof(err), pool: pool)
+        check_status!(status.value, pointerof(err), "AdbcDriverInit(flight_sql)")
+        new(driver, version: version, pool: pool, dl_handle: Pointer(Void).null, owns_driver: true)
       end
 
       def initialize(
         @driver : AdbcCABI::CAdbcDriver,
         @version : Int32 = ADBC_VERSION_1_1_0,
-        @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         @dl_handle : Void* = Pointer(Void).null,
         @owns_driver : Bool = true,
       )
       end
 
       def driver : AdbcCABI::CAdbcDriver
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "CDriverClient is closed") if @closed.get
+        raise Error.new(StatusCode::INVALID_STATE, "CDriverClient is closed") if @closed.get
         @driver
       end
 
       def driver_ptr : AdbcCABI::CAdbcDriver*
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "CDriverClient is closed") if @closed.get
+        raise Error.new(StatusCode::INVALID_STATE, "CDriverClient is closed") if @closed.get
         pointerof(@driver)
       end
 
+      def new_database : CDatabase
+        raise Error.new(StatusCode::INVALID_STATE, "CDriverClient is closed") if @closed.get
+        CDatabase.new(self)
+      end
+
       def open(options : Hash(String, String) = {} of String => String) : CDatabase
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "CDriverClient is closed") if @closed.get
+        raise Error.new(StatusCode::INVALID_STATE, "CDriverClient is closed") if @closed.get
         db = CDatabase.new(self)
         begin
           options.each { |k, v| db.set_option(k, v) }
@@ -244,8 +224,8 @@ module Querious
       end
 
       def self.check_status!(status_code : UInt8, err : AdbcCABI::CAdbcError*, context : String) : Nil
-        return if status_code == AdbcStatusCode::OK.value
-        status = AdbcStatusCode.from_value?(status_code) || AdbcStatusCode::UNKNOWN
+        return if status_code == StatusCode::OK.value
+        status = StatusCode.from_value?(status_code) || StatusCode::UNKNOWN
         msg = context
         vendor_code = 0_i32
         sqlstate = StaticArray(UInt8, 5).new(0_u8)
@@ -257,7 +237,7 @@ module Querious
           sqlstate = err.value.sqlstate
           AdbcDriverBridge.release_c_error(err)
         end
-        raise AdbcError.new(status, msg, vendor_code, sqlstate)
+        raise Error.new(status, msg, vendor_code, sqlstate)
       end
     end
 
@@ -271,33 +251,57 @@ module Querious
 
       def initialize(@client : CDriverClient)
         @c_db = AdbcCABI::CAdbcDatabase.new
+        @c_db.private_driver = @client.driver_ptr
         drv = @client.driver
         fn = drv.database_new
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement DatabaseNew") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement DatabaseNew") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_db), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "DatabaseNew")
       end
 
       def c_database_ptr : AdbcCABI::CAdbcDatabase*
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "CDatabase is closed") if @closed.get
+        raise Error.new(StatusCode::INVALID_STATE, "CDatabase is closed") if @closed.get
         pointerof(@c_db)
       end
 
       def set_option(key : String, value : String) : Nil
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "CDatabase is closed") if @closed.get
+        raise Error.new(StatusCode::INVALID_STATE, "CDatabase is closed") if @closed.get
         fn = @client.driver.database_set_option
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement DatabaseSetOption") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement DatabaseSetOption") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_db), key.to_unsafe, value.to_unsafe, pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "DatabaseSetOption")
       end
 
+      def get_option(key : String) : String?
+        raise Error.new(StatusCode::INVALID_STATE, "CDatabase is closed") if @closed.get
+        return nil unless @client.version >= ADBC_VERSION_1_1_0
+        fn = @client.driver.database_get_option
+        return nil if fn.pointer.null?
+        buf = Bytes.new(256)
+        len = buf.size.to_u64
+        err = AdbcCABI::CAdbcError.new
+        rc = fn.call(pointerof(@c_db), key.to_unsafe, buf.to_unsafe.as(LibC::Char*), pointerof(len), pointerof(err))
+        if rc == StatusCode::NOT_FOUND.value
+          AdbcDriverBridge.release_c_error(pointerof(err))
+          return nil
+        end
+        CDriverClient.check_status!(rc, pointerof(err), "DatabaseGetOption")
+        if len > buf.size.to_u64
+          buf = Bytes.new(len.to_i32)
+          err2 = AdbcCABI::CAdbcError.new
+          rc2 = fn.call(pointerof(@c_db), key.to_unsafe, buf.to_unsafe.as(LibC::Char*), pointerof(len), pointerof(err2))
+          CDriverClient.check_status!(rc2, pointerof(err2), "DatabaseGetOption")
+        end
+        len > 0 ? String.new(buf.to_unsafe, len.to_i32 - 1) : ""
+      end
+
       def init! : Nil
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "CDatabase is closed") if @closed.get
+        raise Error.new(StatusCode::INVALID_STATE, "CDatabase is closed") if @closed.get
         return if @initialized
         fn = @client.driver.database_init
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement DatabaseInit") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement DatabaseInit") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_db), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "DatabaseInit")
@@ -340,19 +344,20 @@ module Querious
 
       def initialize(@database : CDatabase)
         @c_conn = AdbcCABI::CAdbcConnection.new
+        @c_conn.private_driver = @database.client.driver_ptr
         drv = @database.client.driver
 
         new_fn = drv.connection_new
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionNew") if new_fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionNew") if new_fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = new_fn.call(pointerof(@c_conn), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionNew")
 
         init_fn = drv.connection_init
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionInit") if init_fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionInit") if init_fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = init_fn.call(pointerof(@c_conn), @database.c_database_ptr, pointerof(err))
-        if rc != AdbcStatusCode::OK.value
+        if rc != StatusCode::OK.value
           rel_fn = drv.connection_release
           unless rel_fn.pointer.null?
             rel_err = AdbcCABI::CAdbcError.new
@@ -364,7 +369,7 @@ module Querious
       end
 
       def c_connection_ptr : AdbcCABI::CAdbcConnection*
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "CConnection is closed") if @closed.get
+        raise Error.new(StatusCode::INVALID_STATE, "CConnection is closed") if @closed.get
         pointerof(@c_conn)
       end
 
@@ -372,14 +377,14 @@ module Querious
         @database.client
       end
 
-      def memory_pool : Columnar::MemoryPool
+      def memory_pool : Arrow::MemoryPool
         @database.client.pool
       end
 
       def set_option(key : String, value : String) : Nil
         ensure_open!
         fn = client.driver.connection_set_option
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionSetOption") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionSetOption") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_conn), key.to_unsafe, value.to_unsafe, pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionSetOption")
@@ -390,11 +395,11 @@ module Querious
         CStatement.new(self)
       end
 
-      def get_info(info_codes : Array(UInt32)? = nil) : Querious::RecordBatchStream
+      def get_info(info_codes : Array(UInt32)? = nil) : Arrow::BatchStream
         ensure_open!
         fn = client.driver.connection_get_info
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionGetInfo") if fn.pointer.null?
-        c_stream = Columnar::ArrowCABI::ArrowArrayStream.new
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionGetInfo") if fn.pointer.null?
+        c_stream = Arrow::ArrowCABI::ArrowArrayStream.new
         err = AdbcCABI::CAdbcError.new
         codes_ptr = Pointer(UInt32).null
         codes_len = 0_u64
@@ -416,10 +421,10 @@ module Querious
         table_name : String? = nil,
         table_types : Array(String)? = nil,
         column_name : String? = nil,
-      ) : Querious::RecordBatchStream
+      ) : Arrow::BatchStream
         ensure_open!
         fn = client.driver.connection_get_objects
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionGetObjects") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionGetObjects") if fn.pointer.null?
 
         type_ptrs : Array(LibC::Char*)? = nil
         types_c_ptr = Pointer(LibC::Char*).null
@@ -433,7 +438,7 @@ module Querious
           end
         end
 
-        c_stream = Columnar::ArrowCABI::ArrowArrayStream.new
+        c_stream = Arrow::ArrowCABI::ArrowArrayStream.new
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(
           pointerof(@c_conn),
@@ -446,28 +451,27 @@ module Querious
           pointerof(c_stream),
           pointerof(err),
         )
-        # Keep type_ptrs alive across the C call.
         _ = type_ptrs
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionGetObjects")
         ArrowCStreamReader.new(c_stream, memory_pool)
       end
 
-      def get_table_types : Querious::RecordBatchStream
+      def get_table_types : Arrow::BatchStream
         ensure_open!
         fn = client.driver.connection_get_table_types
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionGetTableTypes") if fn.pointer.null?
-        c_stream = Columnar::ArrowCABI::ArrowArrayStream.new
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionGetTableTypes") if fn.pointer.null?
+        c_stream = Arrow::ArrowCABI::ArrowArrayStream.new
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_conn), pointerof(c_stream), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionGetTableTypes")
         ArrowCStreamReader.new(c_stream, memory_pool)
       end
 
-      def get_table_schema(catalog : String?, db_schema : String?, table_name : String) : Columnar::Schema
+      def get_table_schema(catalog : String?, db_schema : String?, table_name : String) : Arrow::Schema
         ensure_open!
         fn = client.driver.connection_get_table_schema
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionGetTableSchema") if fn.pointer.null?
-        c_schema = Columnar::ArrowCABI::ArrowSchema.new
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionGetTableSchema") if fn.pointer.null?
+        c_schema = Arrow::ArrowCABI::ArrowSchema.new
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(
           pointerof(@c_conn),
@@ -479,16 +483,16 @@ module Querious
         )
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionGetTableSchema")
         begin
-          Columnar::CDataInterface.import_schema(pointerof(c_schema))
+          Arrow::CDataInterface.import_schema(pointerof(c_schema))
         ensure
-          Columnar::CDataInterface.release_schema(pointerof(c_schema))
+          Arrow::CDataInterface.release_schema(pointerof(c_schema))
         end
       end
 
       def commit : Nil
         ensure_open!
         fn = client.driver.connection_commit
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionCommit") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionCommit") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_conn), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionCommit")
@@ -497,7 +501,7 @@ module Querious
       def rollback : Nil
         ensure_open!
         fn = client.driver.connection_rollback
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionRollback") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionRollback") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_conn), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionRollback")
@@ -518,7 +522,7 @@ module Querious
       end
 
       private def ensure_open! : Nil
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "CConnection is closed") if @closed.get
+        raise Error.new(StatusCode::INVALID_STATE, "CConnection is closed") if @closed.get
       end
     end
 
@@ -531,17 +535,22 @@ module Querious
 
       def initialize(@connection : CConnection)
         @c_stmt = AdbcCABI::CAdbcStatement.new
+        @c_stmt.private_driver = @connection.client.driver_ptr
         fn = @connection.client.driver.statement_new
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementNew") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementNew") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(@connection.c_connection_ptr, pointerof(@c_stmt), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "StatementNew")
       end
 
+      def memory_pool : Arrow::MemoryPool
+        @connection.memory_pool
+      end
+
       def set_option(key : String, value : String) : Nil
         ensure_open!
         fn = @connection.client.driver.statement_set_option
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementSetOption") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementSetOption") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_stmt), key.to_unsafe, value.to_unsafe, pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "StatementSetOption")
@@ -550,32 +559,31 @@ module Querious
       def sql_query=(sql : String) : Nil
         ensure_open!
         fn = @connection.client.driver.statement_set_sql_query
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementSetSqlQuery") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementSetSqlQuery") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_stmt), sql.to_unsafe, pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "StatementSetSqlQuery")
       end
 
-      def prepare : Columnar::Schema?
+      def prepare : Arrow::Schema?
         ensure_open!
         fn = @connection.client.driver.statement_prepare
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementPrepare") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementPrepare") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_stmt), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "StatementPrepare")
 
-        # If ADBC 1.1.0 StatementExecuteSchema is available, return the result schema.
         if @connection.client.version >= ADBC_VERSION_1_1_0
           es_fn = @connection.client.driver.statement_execute_schema
           unless es_fn.pointer.null?
-            c_schema = Columnar::ArrowCABI::ArrowSchema.new
+            c_schema = Arrow::ArrowCABI::ArrowSchema.new
             es_err = AdbcCABI::CAdbcError.new
             es_rc = es_fn.call(pointerof(@c_stmt), pointerof(c_schema), pointerof(es_err))
-            if es_rc == AdbcStatusCode::OK.value
+            if es_rc == StatusCode::OK.value
               begin
-                return Columnar::CDataInterface.import_schema(pointerof(c_schema))
+                return Arrow::CDataInterface.import_schema(pointerof(c_schema))
               ensure
-                Columnar::CDataInterface.release_schema(pointerof(c_schema))
+                Arrow::CDataInterface.release_schema(pointerof(c_schema))
               end
             else
               AdbcDriverBridge.release_c_error(pointerof(es_err))
@@ -585,54 +593,53 @@ module Querious
         nil
       end
 
-      def execute_schema : Columnar::Schema
+      def execute_schema : Arrow::Schema
         ensure_open!
         if @connection.client.version >= ADBC_VERSION_1_1_0
           fn = @connection.client.driver.statement_execute_schema
           unless fn.pointer.null?
-            c_schema = Columnar::ArrowCABI::ArrowSchema.new
+            c_schema = Arrow::ArrowCABI::ArrowSchema.new
             err = AdbcCABI::CAdbcError.new
             rc = fn.call(pointerof(@c_stmt), pointerof(c_schema), pointerof(err))
             CDriverClient.check_status!(rc, pointerof(err), "StatementExecuteSchema")
             begin
-              return Columnar::CDataInterface.import_schema(pointerof(c_schema))
+              return Arrow::CDataInterface.import_schema(pointerof(c_schema))
             ensure
-              Columnar::CDataInterface.release_schema(pointerof(c_schema))
+              Arrow::CDataInterface.release_schema(pointerof(c_schema))
             end
           end
         end
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementExecuteSchema")
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementExecuteSchema")
       end
 
-      def bind(batch : Columnar::RecordBatch) : Nil
+      def bind(batch : Arrow::RecordBatch) : Nil
         ensure_open!
         fn = @connection.client.driver.statement_bind
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementBind") if fn.pointer.null?
-        c_schema, c_array = Columnar::CDataInterface.export_batch(batch, @connection.memory_pool)
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementBind") if fn.pointer.null?
+        c_schema, c_array = Arrow::CDataInterface.export_batch(batch, @connection.memory_pool)
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_stmt), pointerof(c_array), pointerof(c_schema), pointerof(err))
-        # Defensive release in case a buggy C driver did not release on error.
-        Columnar::CDataInterface.release_array(pointerof(c_array))
-        Columnar::CDataInterface.release_schema(pointerof(c_schema))
+        Arrow::CDataInterface.release_array(pointerof(c_array))
+        Arrow::CDataInterface.release_schema(pointerof(c_schema))
         CDriverClient.check_status!(rc, pointerof(err), "StatementBind")
       end
 
-      def bind_stream(stream : Querious::RecordBatchStream) : Nil
+      def bind_stream(stream : Arrow::BatchStream) : Nil
         ensure_open!
         fn = @connection.client.driver.statement_bind_stream
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementBindStream") if fn.pointer.null?
-        c_stream = StreamBridge.export_record_batch_stream(stream, @connection.memory_pool)
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementBindStream") if fn.pointer.null?
+        c_stream = StreamBridge.export_batch_stream(stream, @connection.memory_pool)
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_stmt), pointerof(c_stream), pointerof(err))
-        Columnar::CDataInterface.release_stream(pointerof(c_stream))
+        Arrow::CDataInterface.release_stream(pointerof(c_stream))
         CDriverClient.check_status!(rc, pointerof(err), "StatementBindStream")
       end
 
       def execute_query : ExecuteResult
         ensure_open!
         fn = @connection.client.driver.statement_execute_query
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementExecuteQuery") if fn.pointer.null?
-        c_stream = Columnar::ArrowCABI::ArrowArrayStream.new
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementExecuteQuery") if fn.pointer.null?
+        c_stream = Arrow::ArrowCABI::ArrowArrayStream.new
         rows_affected = -1_i64
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_stmt), pointerof(c_stream), pointerof(rows_affected), pointerof(err))
@@ -644,10 +651,10 @@ module Querious
       def execute_update : Int64
         ensure_open!
         fn = @connection.client.driver.statement_execute_query
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementExecuteQuery") if fn.pointer.null?
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementExecuteQuery") if fn.pointer.null?
         rows_affected = -1_i64
         err = AdbcCABI::CAdbcError.new
-        rc = fn.call(pointerof(@c_stmt), Pointer(Columnar::ArrowCABI::ArrowArrayStream).null, pointerof(rows_affected), pointerof(err))
+        rc = fn.call(pointerof(@c_stmt), Pointer(Arrow::ArrowCABI::ArrowArrayStream).null, pointerof(rows_affected), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "StatementExecuteQuery(update)")
         rows_affected
       end
@@ -663,7 +670,7 @@ module Querious
       end
 
       private def ensure_open! : Nil
-        raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "CStatement is closed") if @closed.get
+        raise Error.new(StatusCode::INVALID_STATE, "CStatement is closed") if @closed.get
       end
     end
   end

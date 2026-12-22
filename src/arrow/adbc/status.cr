@@ -1,7 +1,7 @@
-require "querious-columnar"
+require "arrow-buffer"
 
-module Querious
-  module Adbc
+module Arrow
+  module ADBC
     VERSION      = "0.1.0"
     ADBC_VERSION = "1.1.0"
 
@@ -9,7 +9,7 @@ module Querious
     ADBC_VERSION_1_1_0 = 1_001_000_i32
 
     # Official Apache Arrow ADBC 1.1.0 status codes (`AdbcStatusCode` in `adbc.h`).
-    enum AdbcStatusCode : UInt8
+    enum StatusCode : UInt8
       OK               =  0_u8
       UNKNOWN          =  1_u8
       NOT_IMPLEMENTED  =  2_u8
@@ -26,6 +26,8 @@ module Querious
       UNAUTHENTICATED  = 13_u8
       UNAUTHORIZED     = 14_u8
     end
+
+    alias AdbcStatusCode = StatusCode
 
     # Official ADBC 1.1.0 `AdbcConnectionGetInfo` info codes.
     module InfoCode
@@ -109,8 +111,8 @@ module Querious
         when Options::INGEST_MODE_CREATE_APPEND, "create_append"
           CreateAppend
         else
-          raise AdbcError.new(
-            AdbcStatusCode::INVALID_ARGUMENT,
+          raise Error.new(
+            StatusCode::INVALID_ARGUMENT,
             "Invalid adbc.ingest.mode value: #{value.inspect}"
           )
         end
@@ -118,13 +120,13 @@ module Querious
     end
 
     # Rich ADBC 1.1.0 exception carrying official status code, vendor code, and 5-byte SQLSTATE.
-    class AdbcError < Querious::Error
-      getter status : AdbcStatusCode
+    class Error < Arrow::Error
+      getter status : StatusCode
       getter vendor_code : Int32
       getter sqlstate : StaticArray(UInt8, 5)
 
       def initialize(
-        @status : AdbcStatusCode,
+        @status : StatusCode,
         message : String,
         @vendor_code : Int32 = 0_i32,
         sqlstate : StaticArray(UInt8, 5) | String? = nil,
@@ -147,35 +149,37 @@ module Querious
         String.new(@sqlstate.to_slice).rstrip('\0')
       end
 
-      # Maps any Crystal/Querious exception to an `AdbcError` with an appropriate ADBC status code.
-      def self.from_exception(ex : Exception) : AdbcError
-        return ex if ex.is_a?(AdbcError)
+      # Maps any Crystal/Arrow exception to an `Arrow::ADBC::Error` with an appropriate ADBC status code.
+      def self.from_exception(ex : Exception) : Error
+        return ex if ex.is_a?(Error)
 
         msg = ex.message || ex.class.name
         status, sqlstate = case ex
-                           when Querious::UnsupportedError
-                             {AdbcStatusCode::NOT_IMPLEMENTED, "0A000"}
-                           when Querious::QueryTimeoutError
-                             {AdbcStatusCode::TIMEOUT, "57014"}
-                           when Querious::QueryCancelledError
-                             {AdbcStatusCode::CANCELLED, "57014"}
-                           when Querious::SchemaError
+                           when Arrow::UnsupportedError
+                             {StatusCode::NOT_IMPLEMENTED, "0A000"}
+                           when Arrow::TimeoutError
+                             {StatusCode::TIMEOUT, "57014"}
+                           when Arrow::CancelledError
+                             {StatusCode::CANCELLED, "57014"}
+                           when Arrow::SchemaError
                              if msg.downcase.includes?("not found")
-                               {AdbcStatusCode::NOT_FOUND, "42P01"}
+                               {StatusCode::NOT_FOUND, "42P01"}
                              else
-                               {AdbcStatusCode::INVALID_ARGUMENT, "42000"}
+                               {StatusCode::INVALID_ARGUMENT, "42000"}
                              end
-                           when Querious::TypeError, Querious::CastError, ArgumentError
-                             {AdbcStatusCode::INVALID_ARGUMENT, "22000"}
+                           when Arrow::TypeError, Arrow::CastError, ArgumentError
+                             {StatusCode::INVALID_ARGUMENT, "22000"}
                            when IO::TimeoutError
-                             {AdbcStatusCode::TIMEOUT, "08000"}
+                             {StatusCode::TIMEOUT, "08000"}
                            when IO::Error
-                             {AdbcStatusCode::IO, "08006"}
+                             {StatusCode::IO, "08006"}
                            else
-                             {AdbcStatusCode::INTERNAL, "XX000"}
+                             {StatusCode::INTERNAL, "XX000"}
                            end
         new(status, msg, 0_i32, sqlstate, cause: ex)
       end
     end
+
+    alias AdbcError = Error
   end
 end

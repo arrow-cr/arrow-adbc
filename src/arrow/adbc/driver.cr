@@ -1,9 +1,11 @@
-require "querious-columnar"
-require "querious-engine"
+require "sync"
+require "arrow-ffi"
 require "./status"
 
-module Querious
-  module Adbc
+module Arrow
+  module ADBC
+    alias BatchReader = Arrow::BatchStream
+
     # Structured metadata objects returned when parsing `Connection#get_objects`.
     struct ColumnObject
       getter name : String
@@ -59,165 +61,143 @@ module Querious
     module MetadataSchemas
       extend self
 
-      def get_info : Columnar::Schema
-        Columnar::Schema.new([
-          Columnar::Field.new("info_name", Columnar::DataType.uint32, nullable: false),
-          Columnar::Field.new("info_value", Columnar::DataType.utf8_view, nullable: true),
+      def get_info : Arrow::Schema
+        Arrow::Schema.new([
+          Arrow::Field.new("info_name", Arrow::DataType.uint32, nullable: false),
+          Arrow::Field.new("info_value", Arrow::DataType.utf8_view, nullable: true),
         ])
       end
 
-      def get_table_types : Columnar::Schema
-        Columnar::Schema.new([
-          Columnar::Field.new("table_type", Columnar::DataType.utf8_view, nullable: false),
+      def get_table_types : Arrow::Schema
+        Arrow::Schema.new([
+          Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
         ])
       end
 
-      def column_struct_type : Columnar::DataType
-        Columnar::DataType.struct_type([
-          {"column_name", Columnar::DataType.utf8_view},
-          {"ordinal_position", Columnar::DataType.int32},
-          {"remarks", Columnar::DataType.utf8_view},
-          {"xdbc_type_name", Columnar::DataType.utf8_view},
+      def column_struct_type : Arrow::DataType
+        Arrow::DataType.struct_type([
+          {"column_name", Arrow::DataType.utf8_view},
+          {"ordinal_position", Arrow::DataType.int32},
+          {"remarks", Arrow::DataType.utf8_view},
+          {"xdbc_type_name", Arrow::DataType.utf8_view},
         ])
       end
 
-      def columns_list_type : Columnar::DataType
-        Columnar::DataType.list(column_struct_type, "table_columns_item")
+      def columns_list_type : Arrow::DataType
+        Arrow::DataType.list(column_struct_type, "table_columns_item")
       end
 
-      def table_struct_type : Columnar::DataType
-        Columnar::DataType.struct_type([
-          {"table_name", Columnar::DataType.utf8_view},
-          {"table_type", Columnar::DataType.utf8_view},
+      def table_struct_type : Arrow::DataType
+        Arrow::DataType.struct_type([
+          {"table_name", Arrow::DataType.utf8_view},
+          {"table_type", Arrow::DataType.utf8_view},
           {"table_columns", columns_list_type},
         ])
       end
 
-      def tables_list_type : Columnar::DataType
-        Columnar::DataType.list(table_struct_type, "db_schema_tables_item")
+      def tables_list_type : Arrow::DataType
+        Arrow::DataType.list(table_struct_type, "db_schema_tables_item")
       end
 
-      def schema_struct_type : Columnar::DataType
-        Columnar::DataType.struct_type([
-          {"db_schema_name", Columnar::DataType.utf8_view},
+      def schema_struct_type : Arrow::DataType
+        Arrow::DataType.struct_type([
+          {"db_schema_name", Arrow::DataType.utf8_view},
           {"db_schema_tables", tables_list_type},
         ])
       end
 
-      def schemas_list_type : Columnar::DataType
-        Columnar::DataType.list(schema_struct_type, "catalog_db_schemas_item")
+      def schemas_list_type : Arrow::DataType
+        Arrow::DataType.list(schema_struct_type, "catalog_db_schemas_item")
       end
 
-      def get_objects : Columnar::Schema
-        Columnar::Schema.new([
-          Columnar::Field.new("catalog_name", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("catalog_db_schemas", schemas_list_type, nullable: true),
+      def get_objects : Arrow::Schema
+        Arrow::Schema.new([
+          Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("catalog_db_schemas", schemas_list_type, nullable: true),
         ])
       end
     end
 
-    # Owns an ordered array of `RecordBatch`es and streams them through the standard
-    # `Querious::RecordBatchStream` protocol, deterministically releasing any unconsumed
-    # batches on `#close`.
-    class ArrayRecordBatchStream < Querious::RecordBatchStream
-      getter schema : Columnar::Schema
+    # Zero-copy bridge converting any `Arrow::BatchStream` into an Arrow C Stream
+    # Interface `ArrowArrayStream` while guaranteeing deterministic `stream.close`
+    # even if the C consumer releases the stream before EOF.
+    module StreamBridge
+      extend self
 
-      @batches : Array(Columnar::RecordBatch)
-      @index = 0
-      @wm_sent = false
-      @closed = false
+      private class StreamCloserState
+        getter stream : Arrow::BatchStream
+        property orig_release : Proc(Arrow::ArrowCABI::ArrowArrayStream*, Nil)
+        @closed = Atomic(Bool).new(false)
 
-      def initialize(@schema : Columnar::Schema, batches : Array(Columnar::RecordBatch) = [] of Columnar::RecordBatch)
-        @batches = batches
-      end
-
-      def self.single(schema : Columnar::Schema, batch : Columnar::RecordBatch?) : ArrayRecordBatchStream
-        arr = [] of Columnar::RecordBatch
-        arr << batch if batch
-        new(schema, arr)
-      end
-
-      def next_message : StreamMessage
-        return EndOfStream.new if @closed
-
-        if @index < @batches.size
-          b = @batches[@index]
-          @index += 1
-          return b
+        def initialize(@stream : Arrow::BatchStream)
+          @orig_release = Proc(Arrow::ArrowCABI::ArrowArrayStream*, Nil).new(Pointer(Void).null, Pointer(Void).null)
         end
 
-        unless @wm_sent
-          @wm_sent = true
-          return Watermark::MAX
+        @[AlwaysInline]
+        def closed? : Bool
+          @closed.get
         end
 
-        @closed = true
-        EndOfStream.new
-      end
-
-      def each_batch(& : Columnar::RecordBatch ->) : Nil
-        return if @closed
-        begin
-          while @index < @batches.size
-            b = @batches[@index]
-            @index += 1
-            yield b
+        def close_stream_once : Nil
+          unless @closed.swap(true)
+            @stream.close
           end
-        ensure
-          close
         end
       end
 
-      def collect_batches : Array(Columnar::RecordBatch)
-        return [] of Columnar::RecordBatch if @closed
-        drain_remaining_batches
-      end
+      @@mutex = Sync::Mutex.new
+      @@closers = {} of UInt64 => StreamCloserState
 
-      # Exports all remaining unconsumed batches directly to an Arrow C Stream
-      # via `CDataInterface.export_stream` and closes this stream deterministically.
-      protected def export_to_c_stream(pool : Columnar::MemoryPool) : Columnar::ArrowCABI::ArrowArrayStream
-        if @closed || @index >= @batches.size
-          close
-          return Columnar::CDataInterface.export_stream(@schema, [] of Columnar::RecordBatch, pool)
+      def export_batch_stream(
+        stream : Arrow::BatchStream,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Arrow::ArrowCABI::ArrowArrayStream
+        if stream.is_a?(Arrow::ArrayBatchStream)
+          batches = stream.drain_remaining_batches
+          begin
+            return Arrow::CDataInterface.export_stream(stream.schema, batches, pool)
+          ensure
+            batches.each(&.release)
+          end
         end
 
-        batches = @index == 0 ? @batches : @batches[@index..]
-        begin
-          Columnar::CDataInterface.export_stream(@schema, batches, pool)
-        ensure
-          close
+        schema = stream.schema
+        state = StreamCloserState.new(stream)
+
+        producer = -> : Arrow::RecordBatch? do
+          return nil if state.closed?
+          batch = state.stream.next_batch
+          if batch.nil?
+            state.close_stream_once
+          end
+          batch
         end
+
+        c_stream = Arrow::CDataInterface.export_stream(schema, producer, pool)
+        pin_id = c_stream.private_data.address
+        state.orig_release = c_stream.release
+        @@mutex.synchronize do
+          @@closers[pin_id] = state
+        end
+        c_stream.release = ->(st : Arrow::ArrowCABI::ArrowArrayStream*) {
+          StreamBridge.release_wrapped_stream(st)
+        }
+        c_stream
       end
 
-      # Transfers ownership of all remaining unconsumed batches to the caller and
-      # marks this stream closed without releasing the transferred batches.
-      protected def drain_remaining_batches : Array(Columnar::RecordBatch)
-        return [] of Columnar::RecordBatch if @closed
-        @closed = true
-        remaining = if @index == 0
-                      out = @batches
-                      @batches = [] of Columnar::RecordBatch
-                      out
-                    elsif @index < @batches.size
-                      out = @batches[@index..]
-                      @batches.clear
-                      out
-                    else
-                      @batches.clear
-                      [] of Columnar::RecordBatch
-                    end
-        @index = 0
-        remaining
-      end
-
-      def close : Nil
-        return if @closed
-        @closed = true
-        while @index < @batches.size
-          @batches[@index].release
-          @index += 1
+      protected def release_wrapped_stream(st : Arrow::ArrowCABI::ArrowArrayStream*) : Void
+        return if st.null? || st.value.private_data.null?
+        pin_id = st.value.private_data.address
+        state = @@mutex.synchronize { @@closers.delete(pin_id) }
+        if s = state
+          begin
+            s.close_stream_once
+          rescue
+            # Ensure C release always runs even if close raises.
+          end
+          orig_release = s.orig_release
+          orig_release.call(st) unless orig_release.pointer.null?
         end
-        @batches.clear
       end
     end
 
@@ -228,8 +208,8 @@ module Querious
       def build_info_stream(
         info_map : Hash(UInt32, String),
         info_codes : Array(UInt32)?,
-        pool : Columnar::MemoryPool,
-      ) : RecordBatchStream
+        pool : Arrow::MemoryPool,
+      ) : Arrow::BatchStream
         schema = MetadataSchemas.get_info
         keys = [] of UInt32
         vals = [] of String
@@ -255,26 +235,26 @@ module Querious
           end
         end
 
-        return ArrayRecordBatchStream.single(schema, nil) if keys.empty?
+        return Arrow::SingleBatchStream.new(schema, nil) if keys.empty?
 
-        cols = [] of Columnar::ColumnArray
+        cols = [] of Arrow::ColumnArray
         begin
-          cols << Columnar::UInt32Array.from_values(keys, pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(vals, pool: pool)
-          batch = Columnar::RecordBatch.new(schema, cols)
-          ArrayRecordBatchStream.single(schema, batch)
+          cols << Arrow::UInt32Array.from_values(keys, pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(vals, pool: pool)
+          batch = Arrow::RecordBatch.new(schema, cols)
+          Arrow::SingleBatchStream.new(schema, batch)
         rescue ex
           cols.each(&.release)
           raise ex
         end
       end
 
-      def parse_info_stream(stream : RecordBatchStream) : Hash(UInt32, String)
+      def parse_info_stream(stream : Arrow::BatchStream) : Hash(UInt32, String)
         result = {} of UInt32 => String
         stream.each_batch do |batch|
           begin
-            code_col = batch["info_name"].as(Columnar::UInt32Array)
-            val_col = batch["info_value"].as(Columnar::Utf8ViewArray)
+            code_col = batch["info_name"].as(Arrow::UInt32Array)
+            val_col = batch["info_value"].as(Arrow::Utf8ViewArray)
             batch.row_count.times do |i|
               if (code = code_col[i]) && (val = val_col[i])
                 result[code] = val
@@ -289,26 +269,26 @@ module Querious
 
       def build_table_types_stream(
         types : Array(String),
-        pool : Columnar::MemoryPool,
-      ) : RecordBatchStream
+        pool : Arrow::MemoryPool,
+      ) : Arrow::BatchStream
         schema = MetadataSchemas.get_table_types
-        return ArrayRecordBatchStream.single(schema, nil) if types.empty?
+        return Arrow::SingleBatchStream.new(schema, nil) if types.empty?
 
-        col = Columnar::Utf8ViewArray.from_values(types, pool: pool)
+        col = Arrow::Utf8ViewArray.from_values(types, pool: pool)
         begin
-          batch = Columnar::RecordBatch.new(schema, [col] of Columnar::ColumnArray)
-          ArrayRecordBatchStream.single(schema, batch)
+          batch = Arrow::RecordBatch.new(schema, [col] of Arrow::ColumnArray)
+          Arrow::SingleBatchStream.new(schema, batch)
         rescue ex
           col.release
           raise ex
         end
       end
 
-      def parse_table_types_stream(stream : RecordBatchStream) : Array(String)
+      def parse_table_types_stream(stream : Arrow::BatchStream) : Array(String)
         out = [] of String
         stream.each_batch do |batch|
           begin
-            col = batch["table_type"].as(Columnar::Utf8ViewArray)
+            col = batch["table_type"].as(Arrow::Utf8ViewArray)
             batch.row_count.times do |i|
               if v = col[i]
                 out << v
@@ -323,30 +303,30 @@ module Querious
 
       def build_objects_stream(
         catalogs : Array(CatalogObject),
-        pool : Columnar::MemoryPool,
-      ) : RecordBatchStream
+        pool : Arrow::MemoryPool,
+      ) : Arrow::BatchStream
         schema = MetadataSchemas.get_objects
-        return ArrayRecordBatchStream.single(schema, nil) if catalogs.empty?
+        return Arrow::SingleBatchStream.new(schema, nil) if catalogs.empty?
 
-        cat_names = Columnar::Utf8ViewArrayBuilder.new(catalogs.size, pool: pool)
-        cat_schemas_list = Columnar::ListArrayBuilder.new(catalogs.size, pool: pool)
+        cat_names = Arrow::Utf8ViewArrayBuilder.new(catalogs.size, pool: pool)
+        cat_schemas_list = Arrow::ListArrayBuilder.new(catalogs.size, pool: pool)
 
-        sch_struct = Columnar::StructArrayBuilder.new(["db_schema_name", "db_schema_tables"], 16, pool: pool)
-        sch_names = Columnar::Utf8ViewArrayBuilder.new(16, pool: pool)
-        sch_tables_list = Columnar::ListArrayBuilder.new(16, pool: pool)
+        sch_struct = Arrow::StructArrayBuilder.new(["db_schema_name", "db_schema_tables"], 16, pool: pool)
+        sch_names = Arrow::Utf8ViewArrayBuilder.new(16, pool: pool)
+        sch_tables_list = Arrow::ListArrayBuilder.new(16, pool: pool)
 
-        tbl_struct = Columnar::StructArrayBuilder.new(["table_name", "table_type", "table_columns"], 32, pool: pool)
-        tbl_names = Columnar::Utf8ViewArrayBuilder.new(32, pool: pool)
-        tbl_types = Columnar::Utf8ViewArrayBuilder.new(32, pool: pool)
-        tbl_cols_list = Columnar::ListArrayBuilder.new(32, pool: pool)
+        tbl_struct = Arrow::StructArrayBuilder.new(["table_name", "table_type", "table_columns"], 32, pool: pool)
+        tbl_names = Arrow::Utf8ViewArrayBuilder.new(32, pool: pool)
+        tbl_types = Arrow::Utf8ViewArrayBuilder.new(32, pool: pool)
+        tbl_cols_list = Arrow::ListArrayBuilder.new(32, pool: pool)
 
-        col_struct = Columnar::StructArrayBuilder.new(["column_name", "ordinal_position", "remarks", "xdbc_type_name"], 64, pool: pool)
-        col_names = Columnar::Utf8ViewArrayBuilder.new(64, pool: pool)
-        col_ordinals = Columnar::PrimitiveArrayBuilder(Int32).new(64, pool: pool)
-        col_remarks = Columnar::Utf8ViewArrayBuilder.new(64, pool: pool)
-        col_type_names = Columnar::Utf8ViewArrayBuilder.new(64, pool: pool)
+        col_struct = Arrow::StructArrayBuilder.new(["column_name", "ordinal_position", "remarks", "xdbc_type_name"], 64, pool: pool)
+        col_names = Arrow::Utf8ViewArrayBuilder.new(64, pool: pool)
+        col_ordinals = Arrow::PrimitiveArrayBuilder(Int32).new(64, pool: pool)
+        col_remarks = Arrow::Utf8ViewArrayBuilder.new(64, pool: pool)
+        col_type_names = Arrow::Utf8ViewArrayBuilder.new(64, pool: pool)
 
-        built = [] of Columnar::ColumnArray
+        built = [] of Arrow::ColumnArray
         begin
           catalogs.each do |cat|
             cat_names.append(cat.name)
@@ -387,7 +367,7 @@ module Querious
             end
           end
 
-          col_children = [] of Columnar::ColumnArray
+          col_children = [] of Arrow::ColumnArray
           begin
             col_children << col_names.finish
             col_children << col_ordinals.finish
@@ -404,7 +384,7 @@ module Querious
           tbl_cols_arr = tbl_cols_list.finish(built.pop, MetadataSchemas.columns_list_type)
           built << tbl_cols_arr
 
-          tbl_children = [] of Columnar::ColumnArray
+          tbl_children = [] of Arrow::ColumnArray
           begin
             tbl_children << tbl_names.finish
             tbl_children << tbl_types.finish
@@ -420,7 +400,7 @@ module Querious
           sch_tables_arr = sch_tables_list.finish(built.pop, MetadataSchemas.tables_list_type)
           built << sch_tables_arr
 
-          sch_children = [] of Columnar::ColumnArray
+          sch_children = [] of Arrow::ColumnArray
           begin
             sch_children << sch_names.finish
             sch_children << built.pop
@@ -436,10 +416,10 @@ module Querious
           built << cat_schemas_arr
 
           cat_names_arr = cat_names.finish
-          top_cols = [cat_names_arr, built.pop] of Columnar::ColumnArray
+          top_cols = [cat_names_arr, built.pop] of Arrow::ColumnArray
           begin
-            batch = Columnar::RecordBatch.new(schema, top_cols)
-            ArrayRecordBatchStream.single(schema, batch)
+            batch = Arrow::RecordBatch.new(schema, top_cols)
+            Arrow::SingleBatchStream.new(schema, batch)
           rescue ex
             top_cols.each(&.release)
             raise ex
@@ -464,24 +444,24 @@ module Querious
         end
       end
 
-      def parse_objects_stream(stream : RecordBatchStream) : Array(CatalogObject)
+      def parse_objects_stream(stream : Arrow::BatchStream) : Array(CatalogObject)
         catalogs = [] of CatalogObject
         stream.each_batch do |batch|
           begin
-            cat_col = batch["catalog_name"].as(Columnar::Utf8ViewArray)
-            sch_list_col = batch["catalog_db_schemas"].as(Columnar::ListArray)
-            sch_struct = sch_list_col.values.as(Columnar::StructArray)
-            sch_name_col = sch_struct.child("db_schema_name").as(Columnar::Utf8ViewArray)
-            tbl_list_col = sch_struct.child("db_schema_tables").as(Columnar::ListArray)
-            tbl_struct = tbl_list_col.values.as(Columnar::StructArray)
-            tbl_name_col = tbl_struct.child("table_name").as(Columnar::Utf8ViewArray)
-            tbl_type_col = tbl_struct.child("table_type").as(Columnar::Utf8ViewArray)
-            col_list_col = tbl_struct.child("table_columns").as(Columnar::ListArray)
-            col_struct = col_list_col.values.as(Columnar::StructArray)
-            col_name_col = col_struct.child("column_name").as(Columnar::Utf8ViewArray)
-            col_ord_col = col_struct.child("ordinal_position").as(Columnar::Int32Array)
-            col_rem_col = col_struct.child("remarks").as(Columnar::Utf8ViewArray)
-            col_type_col = col_struct.child("xdbc_type_name").as(Columnar::Utf8ViewArray)
+            cat_col = batch["catalog_name"].as(Arrow::Utf8ViewArray)
+            sch_list_col = batch["catalog_db_schemas"].as(Arrow::ListArray)
+            sch_struct = sch_list_col.values.as(Arrow::StructArray)
+            sch_name_col = sch_struct.child("db_schema_name").as(Arrow::Utf8ViewArray)
+            tbl_list_col = sch_struct.child("db_schema_tables").as(Arrow::ListArray)
+            tbl_struct = tbl_list_col.values.as(Arrow::StructArray)
+            tbl_name_col = tbl_struct.child("table_name").as(Arrow::Utf8ViewArray)
+            tbl_type_col = tbl_struct.child("table_type").as(Arrow::Utf8ViewArray)
+            col_list_col = tbl_struct.child("table_columns").as(Arrow::ListArray)
+            col_struct = col_list_col.values.as(Arrow::StructArray)
+            col_name_col = col_struct.child("column_name").as(Arrow::Utf8ViewArray)
+            col_ord_col = col_struct.child("ordinal_position").as(Arrow::Int32Array)
+            col_rem_col = col_struct.child("remarks").as(Arrow::Utf8ViewArray)
+            col_type_col = col_struct.child("xdbc_type_name").as(Arrow::Utf8ViewArray)
 
             batch.row_count.times do |ci|
               cname = cat_col[ci] || ""
@@ -643,9 +623,9 @@ module Querious
         max_pos
       end
 
-      def substitute_parameters(sql : String, batch : Columnar::RecordBatch, row : Int32 = 0) : String
+      def substitute_parameters(sql : String, batch : Arrow::RecordBatch, row : Int32 = 0) : String
         if batch.row_count == 0 || row < 0 || row >= batch.row_count
-          raise AdbcError.new(AdbcStatusCode::INVALID_ARGUMENT, "Parameter RecordBatch row #{row} out of bounds for #{batch.row_count} rows")
+          raise Error.new(StatusCode::INVALID_ARGUMENT, "Parameter RecordBatch row #{row} out of bounds for #{batch.row_count} rows")
         end
         literals = Array(String).new(batch.column_count) do |col_idx|
           format_column_literal(batch[col_idx], row)
@@ -694,7 +674,7 @@ module Querious
               i += 1
             elsif b == '?'.ord.to_u8
               if q_idx >= literals.size
-                raise AdbcError.new(AdbcStatusCode::INVALID_ARGUMENT, "Missing bound parameter for placeholder ##{q_idx + 1}")
+                raise Error.new(StatusCode::INVALID_ARGUMENT, "Missing bound parameter for placeholder ##{q_idx + 1}")
               end
               io << literals[q_idx]
               q_idx += 1
@@ -707,7 +687,7 @@ module Querious
                 j += 1
               end
               if num < 1 || num > literals.size
-                raise AdbcError.new(AdbcStatusCode::INVALID_ARGUMENT, "Missing bound parameter for placeholder $#{num}")
+                raise Error.new(StatusCode::INVALID_ARGUMENT, "Missing bound parameter for placeholder $#{num}")
               end
               io << literals[num - 1]
               i = j
@@ -719,32 +699,32 @@ module Querious
         end
       end
 
-      def format_column_literal(col : Columnar::ColumnArray, row : Int32) : String
+      def format_column_literal(col : Arrow::ColumnArray, row : Int32) : String
         return "NULL" if col.null?(row)
         case col
-        when Columnar::BooleanArray
+        when Arrow::BooleanArray
           col[row] ? "TRUE" : "FALSE"
-        when Columnar::Int8Array   then col[row].not_nil!.to_s
-        when Columnar::Int16Array  then col[row].not_nil!.to_s
-        when Columnar::Int32Array  then col[row].not_nil!.to_s
-        when Columnar::Int64Array  then col[row].not_nil!.to_s
-        when Columnar::UInt8Array  then col[row].not_nil!.to_s
-        when Columnar::UInt16Array then col[row].not_nil!.to_s
-        when Columnar::UInt32Array then col[row].not_nil!.to_s
-        when Columnar::UInt64Array then col[row].not_nil!.to_s
-        when Columnar::Float32Array
+        when Arrow::Int8Array   then col[row].not_nil!.to_s
+        when Arrow::Int16Array  then col[row].not_nil!.to_s
+        when Arrow::Int32Array  then col[row].not_nil!.to_s
+        when Arrow::Int64Array  then col[row].not_nil!.to_s
+        when Arrow::UInt8Array  then col[row].not_nil!.to_s
+        when Arrow::UInt16Array then col[row].not_nil!.to_s
+        when Arrow::UInt32Array then col[row].not_nil!.to_s
+        when Arrow::UInt64Array then col[row].not_nil!.to_s
+        when Arrow::Float32Array
           v = col[row].not_nil!
-          raise AdbcError.new(AdbcStatusCode::INVALID_ARGUMENT, "Cannot bind NaN/Infinity float parameter") unless v.finite?
+          raise Error.new(StatusCode::INVALID_ARGUMENT, "Cannot bind NaN/Infinity float parameter") unless v.finite?
           v.to_s
-        when Columnar::Float64Array
+        when Arrow::Float64Array
           v = col[row].not_nil!
-          raise AdbcError.new(AdbcStatusCode::INVALID_ARGUMENT, "Cannot bind NaN/Infinity float parameter") unless v.finite?
+          raise Error.new(StatusCode::INVALID_ARGUMENT, "Cannot bind NaN/Infinity float parameter") unless v.finite?
           v.to_s
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           s = col[row].not_nil!
           "'#{s.gsub('\'', "''")}'"
         else
-          raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Unsupported parameter column type: #{col.data_type}")
+          raise Error.new(StatusCode::NOT_IMPLEMENTED, "Unsupported parameter column type: #{col.data_type}")
         end
       end
 
@@ -780,24 +760,24 @@ module Querious
       end
     end
 
-    # Result of `Statement#execute_query`, pairing the result `RecordBatchStream`
+    # Result of `Statement#execute_query`, pairing the result `Arrow::BatchStream`
     # with `rows_affected` (`-1` when unknown or not applicable).
     struct ExecuteResult
-      getter stream : Querious::RecordBatchStream
+      getter stream : Arrow::BatchStream
       getter rows_affected : Int64
 
-      def initialize(@stream : Querious::RecordBatchStream, @rows_affected : Int64 = -1_i64)
+      def initialize(@stream : Arrow::BatchStream, @rows_affected : Int64 = -1_i64)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @stream.schema
       end
 
-      def collect_batches : Array(Columnar::RecordBatch)
+      def collect_batches : Array(Arrow::RecordBatch)
         @stream.collect_batches
       end
 
-      def each_batch(&block : Columnar::RecordBatch ->) : Nil
+      def each_batch(&block : Arrow::RecordBatch ->) : Nil
         @stream.each_batch(&block)
       end
 
@@ -822,6 +802,12 @@ module Querious
           db.close
         end
       end
+
+      # Allocates an uninitialized `Database` handle for C ABI `DatabaseNew`.
+      # Override in drivers whose `open` requires deferred `set_option` + `init!`.
+      def new_database : Database
+        open
+      end
     end
 
     # Shared ADBC database handle (owns driver-level configuration / connection pools).
@@ -829,6 +815,13 @@ module Querious
       abstract def set_option(key : String, value : String) : Nil
       abstract def connect(options : Hash(String, String) = {} of String => String) : Connection
       abstract def close : Nil
+
+      def get_option(key : String) : String?
+        nil
+      end
+
+      def init! : Nil
+      end
 
       def connect(options : Hash(String, String) = {} of String => String, &block : Connection ->)
         conn = connect(options)
@@ -844,18 +837,38 @@ module Querious
     abstract class Connection
       abstract def set_option(key : String, value : String) : Nil
       abstract def new_statement : Statement
-      abstract def get_info(info_codes : Array(UInt32)? = nil) : Querious::RecordBatchStream
+      abstract def get_info(info_codes : Array(UInt32)? = nil) : Arrow::BatchStream
       abstract def get_objects(
+        depth : ObjectDepth,
+        catalog : String?,
+        db_schema : String?,
+        table_name : String?,
+        table_types : Array(String)?,
+        column_name : String?,
+      ) : Arrow::BatchStream
+
+      def get_objects(
         depth : ObjectDepth = ObjectDepth::All,
         catalog : String? = nil,
         db_schema : String? = nil,
         table_name : String? = nil,
         table_types : Array(String)? = nil,
         column_name : String? = nil,
-      ) : Querious::RecordBatchStream
-      abstract def get_table_types : Querious::RecordBatchStream
-      abstract def get_table_schema(catalog : String?, db_schema : String?, table_name : String) : Columnar::Schema
+      ) : Arrow::BatchStream
+        get_objects(depth, catalog, db_schema, table_name, table_types, column_name)
+      end
+
+      abstract def get_table_types : Arrow::BatchStream
+      abstract def get_table_schema(catalog : String?, db_schema : String?, table_name : String) : Arrow::Schema
       abstract def close : Nil
+
+      def memory_pool : Arrow::MemoryPool
+        Arrow::MemoryPool.default
+      end
+
+      def get_option(key : String) : String?
+        nil
+      end
 
       def autocommit? : Bool
         true
@@ -867,16 +880,16 @@ module Querious
 
       def commit : Nil
         if autocommit?
-          raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Cannot commit when autocommit is enabled")
+          raise Error.new(StatusCode::INVALID_STATE, "Cannot commit when autocommit is enabled")
         end
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Transactions are not implemented by #{self.class}")
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Transactions are not implemented by #{self.class}")
       end
 
       def rollback : Nil
         if autocommit?
-          raise AdbcError.new(AdbcStatusCode::INVALID_STATE, "Cannot rollback when autocommit is enabled")
+          raise Error.new(StatusCode::INVALID_STATE, "Cannot rollback when autocommit is enabled")
         end
-        raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "Transactions are not implemented by #{self.class}")
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Transactions are not implemented by #{self.class}")
       end
 
       def new_statement(&block : Statement ->)
@@ -890,7 +903,7 @@ module Querious
 
       # Convenience helper executing a one-shot SQL query and returning `{Schema, Array(RecordBatch)}`.
       # Caller owns the returned batches and must `#release` each.
-      def query(sql : String) : {Columnar::Schema, Array(Columnar::RecordBatch)}
+      def query(sql : String) : {Arrow::Schema, Array(Arrow::RecordBatch)}
         stmt = new_statement
         begin
           stmt.sql_query = sql
@@ -908,25 +921,42 @@ module Querious
     abstract class Statement
       abstract def set_option(key : String, value : String) : Nil
       abstract def sql_query=(sql : String) : Nil
-      abstract def prepare : Columnar::Schema?
-      abstract def bind(batch : Columnar::RecordBatch) : Nil
-      abstract def bind_stream(stream : Querious::RecordBatchStream) : Nil
+      abstract def prepare : Arrow::Schema?
+      abstract def bind(batch : Arrow::RecordBatch) : Nil
+      abstract def bind_stream(stream : Arrow::BatchStream) : Nil
       abstract def execute_query : ExecuteResult
       abstract def execute_update : Int64
       abstract def close : Nil
+
+      def get_option(key : String) : String?
+        nil
+      end
+
+      def memory_pool : Arrow::MemoryPool
+        Arrow::MemoryPool.default
+      end
+
+      def parameter_schema : Arrow::Schema
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "parameter_schema not supported by #{self.class}")
+      end
 
       def set_sql_query(sql : String) : Nil
         self.sql_query = sql
       end
 
-      def execute_schema : Columnar::Schema
-        prepare || raise AdbcError.new(AdbcStatusCode::NOT_IMPLEMENTED, "execute_schema not supported by #{self.class}")
+      def execute_schema : Arrow::Schema
+        prepare || raise Error.new(StatusCode::NOT_IMPLEMENTED, "execute_schema not supported by #{self.class}")
+      end
+
+      def execute_arrow_stream : {Arrow::ArrowCABI::ArrowArrayStream, Int64}
+        res = execute_query
+        {StreamBridge.export_batch_stream(res.stream, memory_pool), res.rows_affected}
       end
 
       # Convenience helper configuring bulk-ingest options, binding data, and executing `execute_update`.
       def ingest(
         target_table : String,
-        data : Columnar::RecordBatch | Querious::RecordBatchStream,
+        data : Arrow::RecordBatch | Arrow::BatchStream,
         mode : IngestMode = IngestMode::Create,
         catalog : String? = nil,
         db_schema : String? = nil,
@@ -936,9 +966,9 @@ module Querious
         set_option(Options::INGEST_TARGET_CATALOG, catalog) if catalog
         set_option(Options::INGEST_TARGET_DB_SCHEMA, db_schema) if db_schema
         case data
-        when Columnar::RecordBatch
+        when Arrow::RecordBatch
           bind(data)
-        when Querious::RecordBatchStream
+        when Arrow::BatchStream
           bind_stream(data)
         end
         execute_update

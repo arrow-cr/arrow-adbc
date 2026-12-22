@@ -1,22 +1,20 @@
-name: querious-adbc
+name: arrow-adbc
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal + C ABI Apache Arrow ADBC 1.1.0 driver, dynamic C driver loader, and federated TableProvider/CatalogProvider for Querious.
+  Pure-Crystal Apache Arrow ADBC 1.1.0 driver interfaces, Flight SQL ADBC driver,
+  C ABI bridge (`AdbcDriverBridge`), and dynamic C driver client (`CDriverClient`).
+
+dependencies:
+  arrow-ffi:
+    github: arrow-cr/arrow-ffi
+    branch: main
+  arrow-flight-sql:
+    github: arrow-cr/arrow-flight-sql
+    branch: main
 
 crystal: '>= 1.22.0'
 license: MIT
-
-dependencies:
-  querious-columnar:
-    github: querious-cr/columnar
-    branch: main
-  querious-engine:
-    github: querious-cr/engine
-    branch: main
-  querious-flight-sql:
-    github: querious-cr/flight-sql
-    branch: main
