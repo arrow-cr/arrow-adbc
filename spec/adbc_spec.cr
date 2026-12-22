@@ -48,6 +48,9 @@ private class InMemoryFlightSqlService
       raise Arrow::SchemaError.new("Table uploaded not found") unless entry
       return Arrow::ArrayBatchStream.from_retained(entry[0], entry[1])
     end
+    if sql.includes?("FROM orders_multi")
+      return build_multi_orders_stream
+    end
     min_id = sql.includes?("order_id >= 2") ? 2_i64 : 1_i64
     build_orders_stream(min_id)
   end
@@ -195,6 +198,18 @@ private class InMemoryFlightSqlService
       Arrow::Float64Array.from_values(rows.map(&.[2]), pool: @pool).as(Arrow::ColumnArray),
     ])
     Arrow::SingleBatchStream.new(@orders_schema, batch)
+  end
+
+  private def build_multi_orders_stream : Arrow::BatchStream
+    rows = [{1_i64, "us-east", 25.0}, {2_i64, "eu-west", 120.5}, {3_i64, "ap-south", 80.0}]
+    batches = rows.map do |(id, region, amount)|
+      Arrow::RecordBatch.new(@orders_schema, [
+        Arrow::Int64Array.from_values([id], pool: @pool).as(Arrow::ColumnArray),
+        Arrow::Utf8ViewArray.from_values([region], pool: @pool).as(Arrow::ColumnArray),
+        Arrow::Float64Array.from_values([amount], pool: @pool).as(Arrow::ColumnArray),
+      ])
+    end
+    Arrow::ArrayBatchStream.new(@orders_schema, batches)
   end
 end
 
@@ -532,6 +547,40 @@ describe "Arrow::ADBC" do
           Arrow::ADBC::AdbcDriverBridge.live_drivers.should eq(0)
         ensure
           Arrow::ADBC::AdbcDriverBridge.unregister_driver("echo")
+        end
+      end
+    end
+
+    it "cleanly closes ADBC C stream on early-exit with_batches &.first(1) with zero leaks" do
+      with_checked_pool do |server_pool|
+        with_checked_pool do |client_pool|
+          ctx = Fiber::ExecutionContext::Parallel.new("adbc-cabi-early-exit", maximum: 2)
+          service = InMemoryFlightSqlService.new(server_pool)
+          server = Arrow::Flight::FlightServer.new(service, host: "127.0.0.1", port: 0, pool: server_pool, exec_ctx: ctx)
+          server.start
+
+          c_client = Arrow::ADBC::CDriverClient.flight_sql(version: Arrow::ADBC::ADBC_VERSION_1_1_0, pool: client_pool)
+          db = c_client.open({"uri" => server.uri})
+          conn = db.connect
+          begin
+            conn.new_statement do |stmt|
+              stmt.sql_query = "SELECT * FROM orders_multi"
+              res = stmt.execute_query
+              first_ids = res.stream.with_batches do |batches|
+                batches.first(1).map { |b| b["order_id"].as(Arrow::Int64Array).to_a }.to_a
+              end
+              first_ids.should eq([[1_i64]])
+            end
+          ensure
+            conn.close
+            db.close
+            c_client.close
+            server.stop
+            service.release
+          end
+
+          Arrow::ADBC::AdbcDriverBridge.live_handles.should eq(0)
+          Arrow::ADBC::AdbcDriverBridge.live_drivers.should eq(0)
         end
       end
     end
