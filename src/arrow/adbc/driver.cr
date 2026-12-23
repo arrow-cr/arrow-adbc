@@ -61,60 +61,78 @@ module Arrow
     module MetadataSchemas
       extend self
 
+      GET_INFO = Arrow::Schema.new([
+        Arrow::Field.new("info_name", Arrow::DataType.uint32, nullable: false),
+        Arrow::Field.new("info_value", Arrow::DataType.utf8_view, nullable: true),
+      ])
+
+      GET_TABLE_TYPES = Arrow::Schema.new([
+        Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
+      ])
+
+      COLUMN_STRUCT_TYPE = Arrow::DataType.struct_type([
+        {"column_name", Arrow::DataType.utf8_view},
+        {"ordinal_position", Arrow::DataType.int32},
+        {"remarks", Arrow::DataType.utf8_view},
+        {"xdbc_type_name", Arrow::DataType.utf8_view},
+      ])
+
+      COLUMNS_LIST_TYPE = Arrow::DataType.list(COLUMN_STRUCT_TYPE, "table_columns_item")
+
+      TABLE_STRUCT_TYPE = Arrow::DataType.struct_type([
+        {"table_name", Arrow::DataType.utf8_view},
+        {"table_type", Arrow::DataType.utf8_view},
+        {"table_columns", COLUMNS_LIST_TYPE},
+      ])
+
+      TABLES_LIST_TYPE = Arrow::DataType.list(TABLE_STRUCT_TYPE, "db_schema_tables_item")
+
+      SCHEMA_STRUCT_TYPE = Arrow::DataType.struct_type([
+        {"db_schema_name", Arrow::DataType.utf8_view},
+        {"db_schema_tables", TABLES_LIST_TYPE},
+      ])
+
+      SCHEMAS_LIST_TYPE = Arrow::DataType.list(SCHEMA_STRUCT_TYPE, "catalog_db_schemas_item")
+
+      GET_OBJECTS = Arrow::Schema.new([
+        Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("catalog_db_schemas", SCHEMAS_LIST_TYPE, nullable: true),
+      ])
+
       def get_info : Arrow::Schema
-        Arrow::Schema.new([
-          Arrow::Field.new("info_name", Arrow::DataType.uint32, nullable: false),
-          Arrow::Field.new("info_value", Arrow::DataType.utf8_view, nullable: true),
-        ])
+        GET_INFO
       end
 
       def get_table_types : Arrow::Schema
-        Arrow::Schema.new([
-          Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
-        ])
+        GET_TABLE_TYPES
       end
 
       def column_struct_type : Arrow::DataType
-        Arrow::DataType.struct_type([
-          {"column_name", Arrow::DataType.utf8_view},
-          {"ordinal_position", Arrow::DataType.int32},
-          {"remarks", Arrow::DataType.utf8_view},
-          {"xdbc_type_name", Arrow::DataType.utf8_view},
-        ])
+        COLUMN_STRUCT_TYPE
       end
 
       def columns_list_type : Arrow::DataType
-        Arrow::DataType.list(column_struct_type, "table_columns_item")
+        COLUMNS_LIST_TYPE
       end
 
       def table_struct_type : Arrow::DataType
-        Arrow::DataType.struct_type([
-          {"table_name", Arrow::DataType.utf8_view},
-          {"table_type", Arrow::DataType.utf8_view},
-          {"table_columns", columns_list_type},
-        ])
+        TABLE_STRUCT_TYPE
       end
 
       def tables_list_type : Arrow::DataType
-        Arrow::DataType.list(table_struct_type, "db_schema_tables_item")
+        TABLES_LIST_TYPE
       end
 
       def schema_struct_type : Arrow::DataType
-        Arrow::DataType.struct_type([
-          {"db_schema_name", Arrow::DataType.utf8_view},
-          {"db_schema_tables", tables_list_type},
-        ])
+        SCHEMA_STRUCT_TYPE
       end
 
       def schemas_list_type : Arrow::DataType
-        Arrow::DataType.list(schema_struct_type, "catalog_db_schemas_item")
+        SCHEMAS_LIST_TYPE
       end
 
       def get_objects : Arrow::Schema
-        Arrow::Schema.new([
-          Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
-          Arrow::Field.new("catalog_db_schemas", schemas_list_type, nullable: true),
-        ])
+        GET_OBJECTS
       end
     end
 

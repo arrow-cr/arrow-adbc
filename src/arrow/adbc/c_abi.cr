@@ -890,11 +890,10 @@ module Arrow
 
       private def dup_cstr(str : String) : LibC::Char*
         sz = str.bytesize + 1
-        raw = Pointer(Void).null
-        rc = Arrow::AlignedLibC.posix_memalign(pointerof(raw), 8_u64, Math.max(8, sz).to_u64)
-        return Pointer(LibC::Char).null unless rc == 0
+        raw = LibC.malloc(LibC::SizeT.new(sz))
+        return Pointer(LibC::Char).null if raw.null?
         ptr = raw.as(Pointer(UInt8))
-        Arrow::AlignedLibC.memcpy(ptr.as(Void*), str.to_unsafe.as(Void*), str.bytesize.to_u64) if str.bytesize > 0
+        Intrinsics.memcpy(ptr.as(Void*), str.to_unsafe.as(Void*), str.bytesize.to_u64, false) if str.bytesize > 0
         ptr[str.bytesize] = 0_u8
         ptr.as(LibC::Char*)
       end

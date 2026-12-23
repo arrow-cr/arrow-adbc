@@ -45,7 +45,7 @@ module Arrow
       end
 
       def next_batch : Arrow::RecordBatch?
-        return nil if @closed.get || @eof
+        return nil if @eof || @closed.get
 
         begin
           batch = Arrow::CDataInterface.import_stream_next(pointerof(@c_stream), @schema, @pool)
@@ -279,22 +279,23 @@ module Arrow
         return nil unless @client.version >= ADBC_VERSION_1_1_0
         fn = @client.driver.database_get_option
         return nil if fn.pointer.null?
-        buf = Bytes.new(256)
-        len = buf.size.to_u64
+        stack_buf = uninitialized UInt8[256]
+        len = 256_u64
         err = AdbcCABI::CAdbcError.new
-        rc = fn.call(pointerof(@c_db), key.to_unsafe, buf.to_unsafe.as(LibC::Char*), pointerof(len), pointerof(err))
+        rc = fn.call(pointerof(@c_db), key.to_unsafe, stack_buf.to_unsafe.as(LibC::Char*), pointerof(len), pointerof(err))
         if rc == StatusCode::NOT_FOUND.value
           AdbcDriverBridge.release_c_error(pointerof(err))
           return nil
         end
         CDriverClient.check_status!(rc, pointerof(err), "DatabaseGetOption")
-        if len > buf.size.to_u64
+        if len > 256_u64
           buf = Bytes.new(len.to_i32)
           err2 = AdbcCABI::CAdbcError.new
           rc2 = fn.call(pointerof(@c_db), key.to_unsafe, buf.to_unsafe.as(LibC::Char*), pointerof(len), pointerof(err2))
           CDriverClient.check_status!(rc2, pointerof(err2), "DatabaseGetOption")
+          return len > 0 ? String.new(buf.to_unsafe, len.to_i32 - 1) : ""
         end
-        len > 0 ? String.new(buf.to_unsafe, len.to_i32 - 1) : ""
+        len > 0 ? String.new(stack_buf.to_unsafe, len.to_i32 - 1) : ""
       end
 
       def init! : Nil
