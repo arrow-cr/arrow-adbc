@@ -4,7 +4,7 @@ require "arrow-buffer"
 module Arrow
   module ADBC
     # Shard version of `arrow-adbc`.
-    VERSION = "0.1.0"
+    VERSION = "1.0.0"
     # Apache Arrow ADBC specification version implemented by this shard.
     ADBC_VERSION = "1.1.0"
 
