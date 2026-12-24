@@ -15,6 +15,16 @@ module Arrow
     # - `"token"`: Bearer authentication token
     # - `"authorization"` / `"adbc.flight.sql.authorization_header"`: raw `Authorization` header value
     # - `"adbc.flight.sql.rpc.call_header.<name>"`: custom gRPC call headers
+    #
+    # ```
+    # driver = Arrow::ADBC::FlightSqlDriver.new
+    # driver.open({"uri" => "grpc://127.0.0.1:8815", "token" => "secret"}) do |db|
+    #   db.connect do |conn|
+    #     schema, batches = conn.query("SELECT 1 AS n")
+    #     batches.each(&.release)
+    #   end
+    # end
+    # ```
     class FlightSqlDriver < Driver
       getter pool : Arrow::MemoryPool
 

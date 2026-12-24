@@ -5,6 +5,7 @@ require "./c_abi"
 
 module Arrow
   module ADBC
+    # :nodoc:
     {% if flag?(:linux) %}
       @[Link("dl")]
     {% end %}
@@ -74,6 +75,20 @@ module Arrow
     # ADBC 1.1.0 C driver client capable of loading and invoking any C ABI
     # `CAdbcDriver` struct—either dynamically via `dlopen`/`dlsym` on an external
     # `.dylib`/`.so` shared library or in-process via an `AdbcDriverInitFunc`.
+    #
+    # ```
+    # client = Arrow::ADBC::CDriverClient.flight_sql
+    # begin
+    #   client.open({"uri" => "grpc://127.0.0.1:8815"}) do |db|
+    #     db.connect do |conn|
+    #       _schema, batches = conn.query("SELECT 1")
+    #       batches.each(&.release)
+    #     end
+    #   end
+    # ensure
+    #   client.close
+    # end
+    # ```
     class CDriverClient < Driver
       getter version : Int32
       getter pool : Arrow::MemoryPool

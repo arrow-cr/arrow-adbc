@@ -3,10 +3,12 @@ require "arrow-ffi"
 require "./status"
 
 module Arrow
+  # Pure-Crystal Apache Arrow ADBC 1.1.0 driver interfaces, Flight SQL driver,
+  # pluggable C ABI bridge, and dynamic C driver client.
   module ADBC
     alias BatchReader = Arrow::BatchStream
 
-    # Structured metadata objects returned when parsing `Connection#get_objects`.
+    # Column metadata node returned inside `TableObject#columns` when parsing `Connection#get_objects`.
     struct ColumnObject
       getter name : String
       getter ordinal_position : Int32
@@ -22,6 +24,7 @@ module Arrow
       end
     end
 
+    # Table metadata node returned inside `SchemaObject#tables` when parsing `Connection#get_objects`.
     struct TableObject
       getter name : String
       getter table_type : String
@@ -35,6 +38,7 @@ module Arrow
       end
     end
 
+    # Database schema metadata node returned inside `CatalogObject#db_schemas` when parsing `Connection#get_objects`.
     struct SchemaObject
       getter name : String
       getter tables : Array(TableObject)?
@@ -46,6 +50,7 @@ module Arrow
       end
     end
 
+    # Top-level catalog metadata node returned by `MetadataCodec.parse_objects_stream`.
     struct CatalogObject
       getter name : String
       getter db_schemas : Array(SchemaObject)?
@@ -804,14 +809,22 @@ module Arrow
       end
     end
 
-    # ------------------------------------------------------------------
-    # Idiomatic Crystal ADBC 1.1.0 Interfaces
-    # ------------------------------------------------------------------
-
     # Top-level ADBC driver entry point.
+    #
+    # ```
+    # driver = Arrow::ADBC::FlightSqlDriver.new
+    # driver.open({"uri" => "grpc://127.0.0.1:8815"}) do |db|
+    #   db.connect do |conn|
+    #     schema, batches = conn.query("SELECT 1")
+    #     batches.each(&.release)
+    #   end
+    # end
+    # ```
     abstract class Driver
+      # Opens and initializes a `Database` with the supplied driver-specific `options`.
       abstract def open(options : Hash(String, String) = {} of String => String) : Database
 
+      # Opens a `Database`, yields it to the block, and guarantees `#close` in `ensure`.
       def open(options : Hash(String, String) = {} of String => String, &block : Database ->)
         db = open(options)
         begin
@@ -830,17 +843,25 @@ module Arrow
 
     # Shared ADBC database handle (owns driver-level configuration / connection pools).
     abstract class Database
+      # Sets a string configuration option (`key => value`) on this database handle.
       abstract def set_option(key : String, value : String) : Nil
+
+      # Opens a new `Connection` to this database with optional connection-level `options`.
       abstract def connect(options : Hash(String, String) = {} of String => String) : Connection
+
+      # Closes this database handle and releases associated driver resources.
       abstract def close : Nil
 
+      # Returns the value of option `key`, or `nil` if unset.
       def get_option(key : String) : String?
         nil
       end
 
+      # Finalizes database initialization after deferred `#set_option` calls.
       def init! : Nil
       end
 
+      # Opens a `Connection`, yields it to the block, and guarantees `#close` in `ensure`.
       def connect(options : Hash(String, String) = {} of String => String, &block : Connection ->)
         conn = connect(options)
         begin
@@ -853,9 +874,17 @@ module Arrow
 
     # ADBC connection handle providing statements, metadata discovery, and transactions.
     abstract class Connection
+      # Sets a string configuration option (`key => value`) on this connection.
       abstract def set_option(key : String, value : String) : Nil
+
+      # Creates a new `Statement` bound to this connection.
       abstract def new_statement : Statement
+
+      # Returns driver and vendor capability metadata as an `Arrow::BatchStream`.
       abstract def get_info(info_codes : Array(UInt32)? = nil) : Arrow::BatchStream
+
+      # Returns the catalog/schema/table/column hierarchy as an `Arrow::BatchStream`
+      # up to `depth`, optionally filtered by SQL `LIKE` patterns and `table_types`.
       abstract def get_objects(
         depth : ObjectDepth,
         catalog : String?,
@@ -865,6 +894,7 @@ module Arrow
         column_name : String?,
       ) : Arrow::BatchStream
 
+      # Convenience overload of `#get_objects` with default filter arguments.
       def get_objects(
         depth : ObjectDepth = ObjectDepth::All,
         catalog : String? = nil,
@@ -876,8 +906,13 @@ module Arrow
         get_objects(depth, catalog, db_schema, table_name, table_types, column_name)
       end
 
+      # Returns supported table types (e.g. `"TABLE"`, `"VIEW"`) as an `Arrow::BatchStream`.
       abstract def get_table_types : Arrow::BatchStream
+
+      # Returns the `Arrow::Schema` for the specified table.
       abstract def get_table_schema(catalog : String?, db_schema : String?, table_name : String) : Arrow::Schema
+
+      # Closes this connection and releases underlying resources.
       abstract def close : Nil
 
       def memory_pool : Arrow::MemoryPool
@@ -937,13 +972,28 @@ module Arrow
 
     # ADBC statement handle for SQL queries, prepared execution, parameter binding, and bulk ingestion.
     abstract class Statement
+      # Sets a statement-level option such as `Options::INGEST_TARGET_TABLE` or `Options::INGEST_MODE`.
       abstract def set_option(key : String, value : String) : Nil
+
+      # Sets the SQL query text to be prepared or executed by this statement.
       abstract def sql_query=(sql : String) : Nil
+
+      # Prepares the current SQL query on the backend, optionally returning the result `Arrow::Schema`.
       abstract def prepare : Arrow::Schema?
+
+      # Binds a single `Arrow::RecordBatch` as query parameters or bulk-ingestion input.
       abstract def bind(batch : Arrow::RecordBatch) : Nil
+
+      # Binds an `Arrow::BatchStream` as query parameters or bulk-ingestion input.
       abstract def bind_stream(stream : Arrow::BatchStream) : Nil
+
+      # Executes the statement and returns an `ExecuteResult` carrying the result stream and row count.
       abstract def execute_query : ExecuteResult
+
+      # Executes a DDL/DML or bulk-ingestion statement and returns the number of affected rows (`-1` if unknown).
       abstract def execute_update : Int64
+
+      # Closes this statement and releases any server-side prepared handles or bound buffers.
       abstract def close : Nil
 
       def get_option(key : String) : String?
