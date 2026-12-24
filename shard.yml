@@ -10,10 +10,10 @@ description: |
 dependencies:
   arrow-ffi:
     github: arrow-cr/arrow-ffi
-    branch: main
+    version: ~> 1.0.0
   arrow-flight-sql:
     github: arrow-cr/arrow-flight-sql
-    branch: main
+    version: ~> 1.0.0
 
 homepage: https://github.com/arrow-cr/arrow-adbc
 repository: https://github.com/arrow-cr/arrow-adbc
