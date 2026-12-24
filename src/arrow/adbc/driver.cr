@@ -5,16 +5,34 @@ require "./status"
 module Arrow
   # Pure-Crystal Apache Arrow ADBC 1.1.0 driver interfaces, Flight SQL driver,
   # pluggable C ABI bridge, and dynamic C driver client.
+  #
+  # ```
+  # require "arrow-adbc"
+  #
+  # driver = Arrow::ADBC::FlightSqlDriver.new
+  # driver.open({"uri" => "grpc://127.0.0.1:8815"}) do |db|
+  #   db.connect do |conn|
+  #     schema, batches = conn.query("SELECT 1 AS n")
+  #     batches.each(&.release)
+  #   end
+  # end
+  # ```
   module ADBC
+    # Alias for `Arrow::BatchStream` representing a pull-based stream of Arrow record batches.
     alias BatchReader = Arrow::BatchStream
 
     # Column metadata node returned inside `TableObject#columns` when parsing `Connection#get_objects`.
     struct ColumnObject
+      # Column name.
       getter name : String
+      # 1-based ordinal position of the column within its table.
       getter ordinal_position : Int32
+      # Optional human-readable column description or comment.
       getter remarks : String?
+      # Data-source or Arrow type name for the column.
       getter xdbc_type_name : String
 
+      # Creates a `ColumnObject` metadata descriptor.
       def initialize(
         @name : String,
         @ordinal_position : Int32,
@@ -26,10 +44,14 @@ module Arrow
 
     # Table metadata node returned inside `SchemaObject#tables` when parsing `Connection#get_objects`.
     struct TableObject
+      # Table name.
       getter name : String
+      # Table type (e.g. `"TABLE"`, `"VIEW"`).
       getter table_type : String
+      # Columns belonging to the table, or `nil` when queried at a shallower `ObjectDepth`.
       getter columns : Array(ColumnObject)?
 
+      # Creates a `TableObject` metadata descriptor.
       def initialize(
         @name : String,
         @table_type : String,
@@ -40,9 +62,12 @@ module Arrow
 
     # Database schema metadata node returned inside `CatalogObject#db_schemas` when parsing `Connection#get_objects`.
     struct SchemaObject
+      # Database schema name.
       getter name : String
+      # Tables belonging to the schema, or `nil` when queried at a shallower `ObjectDepth`.
       getter tables : Array(TableObject)?
 
+      # Creates a `SchemaObject` metadata descriptor.
       def initialize(
         @name : String,
         @tables : Array(TableObject)? = nil,
@@ -52,9 +77,12 @@ module Arrow
 
     # Top-level catalog metadata node returned by `MetadataCodec.parse_objects_stream`.
     struct CatalogObject
+      # Catalog name.
       getter name : String
+      # Schemas belonging to the catalog, or `nil` when queried at `ObjectDepth::Catalogs`.
       getter db_schemas : Array(SchemaObject)?
 
+      # Creates a `CatalogObject` metadata descriptor.
       def initialize(
         @name : String,
         @db_schemas : Array(SchemaObject)? = nil,
@@ -63,18 +91,26 @@ module Arrow
     end
 
     # Arrow schemas for ADBC 1.1.0 metadata streams (`get_info`, `get_table_types`, `get_objects`).
+    #
+    # ```
+    # schema = Arrow::ADBC::MetadataSchemas.get_info
+    # schema.fields.map(&.name) # => ["info_name", "info_value"]
+    # ```
     module MetadataSchemas
       extend self
 
+      # Schema for `Connection#get_info` (`info_name`, `info_value`).
       GET_INFO = Arrow::Schema.new([
         Arrow::Field.new("info_name", Arrow::DataType.uint32, nullable: false),
         Arrow::Field.new("info_value", Arrow::DataType.utf8_view, nullable: true),
       ])
 
+      # Schema for `Connection#get_table_types` (`table_type`).
       GET_TABLE_TYPES = Arrow::Schema.new([
         Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
       ])
 
+      # Struct `DataType` for individual column entries inside `GET_OBJECTS`.
       COLUMN_STRUCT_TYPE = Arrow::DataType.struct_type([
         {"column_name", Arrow::DataType.utf8_view},
         {"ordinal_position", Arrow::DataType.int32},
@@ -82,60 +118,75 @@ module Arrow
         {"xdbc_type_name", Arrow::DataType.utf8_view},
       ])
 
+      # List `DataType` of `COLUMN_STRUCT_TYPE` entries inside `TABLE_STRUCT_TYPE`.
       COLUMNS_LIST_TYPE = Arrow::DataType.list(COLUMN_STRUCT_TYPE, "table_columns_item")
 
+      # Struct `DataType` for individual table entries inside `GET_OBJECTS`.
       TABLE_STRUCT_TYPE = Arrow::DataType.struct_type([
         {"table_name", Arrow::DataType.utf8_view},
         {"table_type", Arrow::DataType.utf8_view},
         {"table_columns", COLUMNS_LIST_TYPE},
       ])
 
+      # List `DataType` of `TABLE_STRUCT_TYPE` entries inside `SCHEMA_STRUCT_TYPE`.
       TABLES_LIST_TYPE = Arrow::DataType.list(TABLE_STRUCT_TYPE, "db_schema_tables_item")
 
+      # Struct `DataType` for individual database schema entries inside `GET_OBJECTS`.
       SCHEMA_STRUCT_TYPE = Arrow::DataType.struct_type([
         {"db_schema_name", Arrow::DataType.utf8_view},
         {"db_schema_tables", TABLES_LIST_TYPE},
       ])
 
+      # List `DataType` of `SCHEMA_STRUCT_TYPE` entries inside `GET_OBJECTS`.
       SCHEMAS_LIST_TYPE = Arrow::DataType.list(SCHEMA_STRUCT_TYPE, "catalog_db_schemas_item")
 
+      # Top-level schema for `Connection#get_objects` (`catalog_name`, `catalog_db_schemas`).
       GET_OBJECTS = Arrow::Schema.new([
         Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
         Arrow::Field.new("catalog_db_schemas", SCHEMAS_LIST_TYPE, nullable: true),
       ])
 
+      # Returns `GET_INFO`.
       def get_info : Arrow::Schema
         GET_INFO
       end
 
+      # Returns `GET_TABLE_TYPES`.
       def get_table_types : Arrow::Schema
         GET_TABLE_TYPES
       end
 
+      # Returns `COLUMN_STRUCT_TYPE`.
       def column_struct_type : Arrow::DataType
         COLUMN_STRUCT_TYPE
       end
 
+      # Returns `COLUMNS_LIST_TYPE`.
       def columns_list_type : Arrow::DataType
         COLUMNS_LIST_TYPE
       end
 
+      # Returns `TABLE_STRUCT_TYPE`.
       def table_struct_type : Arrow::DataType
         TABLE_STRUCT_TYPE
       end
 
+      # Returns `TABLES_LIST_TYPE`.
       def tables_list_type : Arrow::DataType
         TABLES_LIST_TYPE
       end
 
+      # Returns `SCHEMA_STRUCT_TYPE`.
       def schema_struct_type : Arrow::DataType
         SCHEMA_STRUCT_TYPE
       end
 
+      # Returns `SCHEMAS_LIST_TYPE`.
       def schemas_list_type : Arrow::DataType
         SCHEMAS_LIST_TYPE
       end
 
+      # Returns `GET_OBJECTS`.
       def get_objects : Arrow::Schema
         GET_OBJECTS
       end
@@ -171,6 +222,8 @@ module Arrow
       @@mutex = Sync::Mutex.new
       @@closers = {} of UInt64 => StreamCloserState
 
+      # Exports `stream` as an owned Arrow C Stream Interface `ArrowArrayStream`,
+      # ensuring `stream.close` runs when the C stream is exhausted or released.
       def export_batch_stream(
         stream : Arrow::BatchStream,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -208,6 +261,7 @@ module Arrow
         c_stream
       end
 
+      # :nodoc:
       protected def release_wrapped_stream(st : Arrow::ArrowCABI::ArrowArrayStream*) : Void
         return if st.null? || st.value.private_data.null?
         pin_id = st.value.private_data.address
@@ -225,9 +279,17 @@ module Arrow
     end
 
     # Builds and parses ADBC 1.1.0 Arrow metadata batches (`get_info`, `get_table_types`, `get_objects`).
+    #
+    # ```
+    # stream = Arrow::ADBC::MetadataCodec.build_table_types_stream(["TABLE", "VIEW"], Arrow::MemoryPool.default)
+    # types = Arrow::ADBC::MetadataCodec.parse_table_types_stream(stream)
+    # types # => ["TABLE", "VIEW"]
+    # ```
     module MetadataCodec
       extend self
 
+      # Encodes `info_map` (optionally filtered to `info_codes`) into an `Arrow::BatchStream`
+      # matching `MetadataSchemas::GET_INFO`.
       def build_info_stream(
         info_map : Hash(UInt32, String),
         info_codes : Array(UInt32)?,
@@ -272,6 +334,7 @@ module Arrow
         end
       end
 
+      # Consumes an `Arrow::BatchStream` matching `MetadataSchemas::GET_INFO` into a `Hash(UInt32, String)`.
       def parse_info_stream(stream : Arrow::BatchStream) : Hash(UInt32, String)
         result = {} of UInt32 => String
         stream.each_batch do |batch|
@@ -290,6 +353,7 @@ module Arrow
         result
       end
 
+      # Encodes table `types` into an `Arrow::BatchStream` matching `MetadataSchemas::GET_TABLE_TYPES`.
       def build_table_types_stream(
         types : Array(String),
         pool : Arrow::MemoryPool,
@@ -307,6 +371,7 @@ module Arrow
         end
       end
 
+      # Consumes an `Arrow::BatchStream` matching `MetadataSchemas::GET_TABLE_TYPES` into an `Array(String)`.
       def parse_table_types_stream(stream : Arrow::BatchStream) : Array(String)
         out = [] of String
         stream.each_batch do |batch|
@@ -324,6 +389,7 @@ module Arrow
         out
       end
 
+      # Encodes nested `catalogs` metadata into an `Arrow::BatchStream` matching `MetadataSchemas::GET_OBJECTS`.
       def build_objects_stream(
         catalogs : Array(CatalogObject),
         pool : Arrow::MemoryPool,
@@ -467,6 +533,7 @@ module Arrow
         end
       end
 
+      # Consumes an `Arrow::BatchStream` matching `MetadataSchemas::GET_OBJECTS` into `Array(CatalogObject)`.
       def parse_objects_stream(stream : Arrow::BatchStream) : Array(CatalogObject)
         catalogs = [] of CatalogObject
         stream.each_batch do |batch|
@@ -537,9 +604,15 @@ module Arrow
     end
 
     # Shared SQL helper utilities (LIKE matching, placeholder binding, identifier quoting).
+    #
+    # ```
+    # Arrow::ADBC::SqlUtils.sql_like_match?("users_2026", "users_%") # => true
+    # Arrow::ADBC::SqlUtils.quote_identifier("my table")             # => "\"my table\""
+    # ```
     module SqlUtils
       extend self
 
+      # Evaluates SQL `LIKE` pattern matching (`%`, `_`, and `\` escapes) against `value`.
       def sql_like_match?(value : String, pattern : String) : Bool
         v = value.chars
         p_chars = pattern.chars
@@ -591,6 +664,8 @@ module Arrow
         ti == tokens.size
       end
 
+      # Counts positional (`?`) or numbered (`$1`, `$2`, ...) parameter placeholders in `sql`,
+      # ignoring occurrences inside single- or double-quoted strings.
       def count_placeholders(sql : String) : Int32
         return 0 if !sql.byte_index('?'.ord.to_u8) && !sql.byte_index('$'.ord.to_u8)
 
@@ -646,6 +721,7 @@ module Arrow
         max_pos
       end
 
+      # Replaces `?` and `$N` placeholders in `sql` with SQL literals formatted from `row` of `batch`.
       def substitute_parameters(sql : String, batch : Arrow::RecordBatch, row : Int32 = 0) : String
         if batch.row_count == 0 || row < 0 || row >= batch.row_count
           raise Error.new(StatusCode::INVALID_ARGUMENT, "Parameter RecordBatch row #{row} out of bounds for #{batch.row_count} rows")
@@ -656,6 +732,7 @@ module Arrow
         substitute_literals(sql, literals)
       end
 
+      # Replaces `?` and `$N` placeholders in `sql` with preformatted SQL `literals`.
       def substitute_literals(sql : String, literals : Array(String)) : String
         String.build(sql.bytesize + 32) do |io|
           q_idx = 0
@@ -722,6 +799,7 @@ module Arrow
         end
       end
 
+      # Formats element `row` of Arrow column `col` as a SQL literal string.
       def format_column_literal(col : Arrow::ColumnArray, row : Int32) : String
         return "NULL" if col.null?(row)
         case col
@@ -751,11 +829,13 @@ module Arrow
         end
       end
 
+      # Quotes SQL identifier `ident` using `quote_char`, doubling embedded quote characters.
       def quote_identifier(ident : String, quote_char : Char = '"') : String
         q = quote_char.to_s
         "#{q}#{ident.gsub(q, q + q)}#{q}"
       end
 
+      # Formats an unquoted dot-separated table reference from optional `catalog`, `db_schema`, and `table_name`.
       def format_table_ref(catalog : String?, db_schema : String?, table_name : String) : String
         parts = [] of String
         if c = catalog
@@ -768,6 +848,7 @@ module Arrow
         parts.join('.')
       end
 
+      # Formats a quoted dot-separated table reference from optional `catalog`, `db_schema`, and `table_name`.
       def quote_table_ref(catalog : String?, db_schema : String?, table_name : String, quote_char : Char = '"') : String
         parts = [] of String
         if c = catalog
@@ -785,25 +866,44 @@ module Arrow
 
     # Result of `Statement#execute_query`, pairing the result `Arrow::BatchStream`
     # with `rows_affected` (`-1` when unknown or not applicable).
+    #
+    # ```
+    # res = stmt.execute_query
+    # begin
+    #   res.each_batch do |batch|
+    #     puts batch.row_count
+    #     batch.release
+    #   end
+    # ensure
+    #   res.close
+    # end
+    # ```
     struct ExecuteResult
+      # Pull-based Arrow result stream.
       getter stream : Arrow::BatchStream
+      # Number of rows affected by the statement, or `-1` if unknown.
       getter rows_affected : Int64
 
+      # Creates an `ExecuteResult` wrapping `stream` and `rows_affected`.
       def initialize(@stream : Arrow::BatchStream, @rows_affected : Int64 = -1_i64)
       end
 
+      # Returns the result `Arrow::Schema` from `#stream`.
       def schema : Arrow::Schema
         @stream.schema
       end
 
+      # Collects all remaining `Arrow::RecordBatch`es from `#stream`. Caller must `#release` each.
       def collect_batches : Array(Arrow::RecordBatch)
         @stream.collect_batches
       end
 
+      # Yields each `Arrow::RecordBatch` from `#stream`. Caller must `#release` each yielded batch.
       def each_batch(&block : Arrow::RecordBatch ->) : Nil
         @stream.each_batch(&block)
       end
 
+      # Closes the underlying `#stream`.
       def close : Nil
         @stream.close
       end
@@ -915,22 +1015,27 @@ module Arrow
       # Closes this connection and releases underlying resources.
       abstract def close : Nil
 
+      # Returns the `Arrow::MemoryPool` used for allocations on this connection.
       def memory_pool : Arrow::MemoryPool
         Arrow::MemoryPool.default
       end
 
+      # Returns the value of connection option `key`, or `nil` if unset.
       def get_option(key : String) : String?
         nil
       end
 
+      # Returns `true` when autocommit mode is enabled.
       def autocommit? : Bool
         true
       end
 
+      # Enables or disables autocommit mode via `Options::CONNECTION_AUTOCOMMIT`.
       def autocommit=(enabled : Bool) : Nil
         set_option(Options::CONNECTION_AUTOCOMMIT, enabled ? Options::OPTION_VALUE_ENABLED : Options::OPTION_VALUE_DISABLED)
       end
 
+      # Commits the current transaction when autocommit is disabled.
       def commit : Nil
         if autocommit?
           raise Error.new(StatusCode::INVALID_STATE, "Cannot commit when autocommit is enabled")
@@ -938,6 +1043,7 @@ module Arrow
         raise Error.new(StatusCode::NOT_IMPLEMENTED, "Transactions are not implemented by #{self.class}")
       end
 
+      # Rolls back the current transaction when autocommit is disabled.
       def rollback : Nil
         if autocommit?
           raise Error.new(StatusCode::INVALID_STATE, "Cannot rollback when autocommit is enabled")
@@ -945,6 +1051,7 @@ module Arrow
         raise Error.new(StatusCode::NOT_IMPLEMENTED, "Transactions are not implemented by #{self.class}")
       end
 
+      # Opens a `Statement`, yields it to the block, and guarantees `#close` in `ensure`.
       def new_statement(&block : Statement ->)
         stmt = new_statement
         begin
@@ -996,26 +1103,33 @@ module Arrow
       # Closes this statement and releases any server-side prepared handles or bound buffers.
       abstract def close : Nil
 
+      # Returns the value of statement option `key`, or `nil` if unset.
       def get_option(key : String) : String?
         nil
       end
 
+      # Returns the `Arrow::MemoryPool` used for allocations on this statement.
       def memory_pool : Arrow::MemoryPool
         Arrow::MemoryPool.default
       end
 
+      # Returns the parameter `Arrow::Schema` for a prepared statement.
       def parameter_schema : Arrow::Schema
         raise Error.new(StatusCode::NOT_IMPLEMENTED, "parameter_schema not supported by #{self.class}")
       end
 
+      # Alias for `#sql_query=` matching the C ADBC naming convention.
       def set_sql_query(sql : String) : Nil
         self.sql_query = sql
       end
 
+      # Returns the result `Arrow::Schema` of the statement without fetching rows.
       def execute_schema : Arrow::Schema
         prepare || raise Error.new(StatusCode::NOT_IMPLEMENTED, "execute_schema not supported by #{self.class}")
       end
 
+      # Executes the query and exports the result as an Arrow C Stream Interface
+      # `{ArrowArrayStream, rows_affected}` tuple.
       def execute_arrow_stream : {Arrow::ArrowCABI::ArrowArrayStream, Int64}
         res = execute_query
         {StreamBridge.export_batch_stream(res.stream, memory_pool), res.rows_affected}

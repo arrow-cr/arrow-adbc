@@ -1,95 +1,164 @@
 require "arrow-buffer"
 
+# Apache Arrow columnar data platform for Crystal.
 module Arrow
   module ADBC
-    VERSION      = "0.1.0"
+    # Shard version of `arrow-adbc`.
+    VERSION = "0.1.0"
+    # Apache Arrow ADBC specification version implemented by this shard.
     ADBC_VERSION = "1.1.0"
 
+    # ADBC 1.0.0 C ABI version integer (`1_000_000`).
     ADBC_VERSION_1_0_0 = 1_000_000_i32
+    # ADBC 1.1.0 C ABI version integer (`1_001_000`).
     ADBC_VERSION_1_1_0 = 1_001_000_i32
 
     # Official Apache Arrow ADBC 1.1.0 status codes (`AdbcStatusCode` in `adbc.h`).
     enum StatusCode : UInt8
-      OK               =  0_u8
-      UNKNOWN          =  1_u8
-      NOT_IMPLEMENTED  =  2_u8
-      NOT_FOUND        =  3_u8
-      ALREADY_EXISTS   =  4_u8
-      INVALID_ARGUMENT =  5_u8
-      INVALID_STATE    =  6_u8
-      INVALID_DATA     =  7_u8
-      INTEGRITY        =  8_u8
-      INTERNAL         =  9_u8
-      IO               = 10_u8
-      CANCELLED        = 11_u8
-      TIMEOUT          = 12_u8
-      UNAUTHENTICATED  = 13_u8
-      UNAUTHORIZED     = 14_u8
+      # Operation completed successfully (`0`).
+      OK = 0_u8
+      # Unknown error occurred (`1`).
+      UNKNOWN = 1_u8
+      # Operation is not implemented or supported (`2`).
+      NOT_IMPLEMENTED = 2_u8
+      # Requested resource (table, option, driver, etc.) was not found (`3`).
+      NOT_FOUND = 3_u8
+      # Resource already exists (`4`).
+      ALREADY_EXISTS = 4_u8
+      # Invalid argument supplied by caller (`5`).
+      INVALID_ARGUMENT = 5_u8
+      # Handle is in an invalid state for the requested operation (`6`).
+      INVALID_STATE = 6_u8
+      # Invalid or corrupted data encountered (`7`).
+      INVALID_DATA = 7_u8
+      # Database constraint or integrity violation (`8`).
+      INTEGRITY = 8_u8
+      # Internal driver or server error (`9`).
+      INTERNAL = 9_u8
+      # I/O or network transport failure (`10`).
+      IO = 10_u8
+      # Operation was cancelled (`11`).
+      CANCELLED = 11_u8
+      # Operation timed out (`12`).
+      TIMEOUT = 12_u8
+      # Authentication failed or credentials missing (`13`).
+      UNAUTHENTICATED = 13_u8
+      # Authenticated caller lacks permission (`14`).
+      UNAUTHORIZED = 14_u8
     end
 
+    # Alias for `StatusCode` matching the C `AdbcStatusCode` typedef name.
     alias AdbcStatusCode = StatusCode
 
     # Official ADBC 1.1.0 `AdbcConnectionGetInfo` info codes.
     module InfoCode
-      VENDOR_NAME          = 0_u32
-      VENDOR_VERSION       = 1_u32
+      # Database vendor or product name (`0`).
+      VENDOR_NAME = 0_u32
+      # Database vendor or product version string (`1`).
+      VENDOR_VERSION = 1_u32
+      # Apache Arrow version used by the vendor (`2`).
       VENDOR_ARROW_VERSION = 2_u32
-      VENDOR_SQL           = 3_u32
-      VENDOR_SUBSTRAIT     = 4_u32
+      # Whether the vendor supports SQL (`3`).
+      VENDOR_SQL = 3_u32
+      # Whether the vendor supports Substrait (`4`).
+      VENDOR_SUBSTRAIT = 4_u32
+      # Minimum Substrait version supported by the vendor (`5`).
       VENDOR_SUBSTRAIT_MIN = 5_u32
+      # Maximum Substrait version supported by the vendor (`6`).
       VENDOR_SUBSTRAIT_MAX = 6_u32
 
-      DRIVER_NAME          = 100_u32
-      DRIVER_VERSION       = 101_u32
+      # ADBC driver name (`100`).
+      DRIVER_NAME = 100_u32
+      # ADBC driver version string (`101`).
+      DRIVER_VERSION = 101_u32
+      # Apache Arrow version used by the driver (`102`).
       DRIVER_ARROW_VERSION = 102_u32
-      DRIVER_ADBC_VERSION  = 103_u32
+      # ADBC specification version integer supported by the driver (`103`).
+      DRIVER_ADBC_VERSION = 103_u32
     end
 
     # Official ADBC 1.1.0 canonical option names and values.
     module Options
-      URI                          = "uri"
-      USERNAME                     = "username"
-      PASSWORD                     = "password"
-      TOKEN                        = "token"
-      AUTHORIZATION                = "authorization"
-      FLIGHT_SQL_AUTH_HEADER       = "adbc.flight.sql.authorization_header"
-      FLIGHT_SQL_CALL_HEADER_PREF  = "adbc.flight.sql.rpc.call_header."
-      CONNECTION_AUTOCOMMIT        = "adbc.connection.autocommit"
-      CONNECTION_READ_ONLY         = "adbc.connection.readonly"
-      CONNECTION_CURRENT_CATALOG   = "adbc.connection.catalog"
+      # Database connection URI option (`"uri"`).
+      URI = "uri"
+      # Authentication username option (`"username"`).
+      USERNAME = "username"
+      # Authentication password option (`"password"`).
+      PASSWORD = "password"
+      # Bearer authentication token option (`"token"`).
+      TOKEN = "token"
+      # Raw `Authorization` header option (`"authorization"`).
+      AUTHORIZATION = "authorization"
+      # Flight SQL `Authorization` header option (`"adbc.flight.sql.authorization_header"`).
+      FLIGHT_SQL_AUTH_HEADER = "adbc.flight.sql.authorization_header"
+      # Prefix for custom Flight SQL gRPC call headers (`"adbc.flight.sql.rpc.call_header."`).
+      FLIGHT_SQL_CALL_HEADER_PREF = "adbc.flight.sql.rpc.call_header."
+      # Connection autocommit toggle option (`"adbc.connection.autocommit"`).
+      CONNECTION_AUTOCOMMIT = "adbc.connection.autocommit"
+      # Connection read-only mode option (`"adbc.connection.readonly"`).
+      CONNECTION_READ_ONLY = "adbc.connection.readonly"
+      # Current default catalog option (`"adbc.connection.catalog"`).
+      CONNECTION_CURRENT_CATALOG = "adbc.connection.catalog"
+      # Current default database schema option (`"adbc.connection.db_schema"`).
       CONNECTION_CURRENT_DB_SCHEMA = "adbc.connection.db_schema"
-      INGEST_TARGET_TABLE          = "adbc.ingest.target_table"
-      INGEST_TARGET_CATALOG        = "adbc.ingest.target_catalog"
-      INGEST_TARGET_DB_SCHEMA      = "adbc.ingest.target_db_schema"
-      INGEST_MODE                  = "adbc.ingest.mode"
-      INGEST_MODE_CREATE           = "adbc.ingest.mode.create"
-      INGEST_MODE_APPEND           = "adbc.ingest.mode.append"
-      INGEST_MODE_REPLACE          = "adbc.ingest.mode.replace"
-      INGEST_MODE_CREATE_APPEND    = "adbc.ingest.mode.create_append"
-      INGEST_TEMPORARY             = "adbc.ingest.temporary"
-      OPTION_VALUE_ENABLED         = "true"
-      OPTION_VALUE_DISABLED        = "false"
+      # Target table name for bulk ingestion (`"adbc.ingest.target_table"`).
+      INGEST_TARGET_TABLE = "adbc.ingest.target_table"
+      # Target catalog name for bulk ingestion (`"adbc.ingest.target_catalog"`).
+      INGEST_TARGET_CATALOG = "adbc.ingest.target_catalog"
+      # Target database schema name for bulk ingestion (`"adbc.ingest.target_db_schema"`).
+      INGEST_TARGET_DB_SCHEMA = "adbc.ingest.target_db_schema"
+      # Bulk ingestion mode option (`"adbc.ingest.mode"`).
+      INGEST_MODE = "adbc.ingest.mode"
+      # Ingestion mode: create a new table, failing if it already exists.
+      INGEST_MODE_CREATE = "adbc.ingest.mode.create"
+      # Ingestion mode: append rows to an existing table.
+      INGEST_MODE_APPEND = "adbc.ingest.mode.append"
+      # Ingestion mode: replace an existing table (or create if absent).
+      INGEST_MODE_REPLACE = "adbc.ingest.mode.replace"
+      # Ingestion mode: create the table if absent, otherwise append rows.
+      INGEST_MODE_CREATE_APPEND = "adbc.ingest.mode.create_append"
+      # Whether bulk ingestion targets a temporary table (`"adbc.ingest.temporary"`).
+      INGEST_TEMPORARY = "adbc.ingest.temporary"
+      # Canonical string value enabling a boolean option (`"true"`).
+      OPTION_VALUE_ENABLED = "true"
+      # Canonical string value disabling a boolean option (`"false"`).
+      OPTION_VALUE_DISABLED = "false"
     end
 
     # Official ADBC `AdbcConnectionGetObjects` hierarchy depth constants.
     enum ObjectDepth : Int32
-      All       = 0
-      Catalogs  = 1
+      # Return catalogs, schemas, tables, and columns (`0`).
+      All = 0
+      # Return catalogs only (`1`).
+      Catalogs = 1
+      # Return catalogs and database schemas (`2`).
       DbSchemas = 2
-      Tables    = 3
+      # Return catalogs, schemas, and tables (`3`).
+      Tables = 3
 
+      # Alias for `ObjectDepth::All` (include column metadata).
       def self.columns : ObjectDepth
         All
       end
     end
 
     # Bulk ingestion mode for `Statement#ingest` / `adbc.ingest.mode`.
+    #
+    # ```
+    # mode = Arrow::ADBC::IngestMode.parse("append")
+    # mode.option_value # => "adbc.ingest.mode.append"
+    # ```
     enum IngestMode : UInt8
+      # Create a new table; fail if it already exists.
       Create
+      # Append to an existing table; fail if it does not exist.
       Append
+      # Drop/replace an existing table or create it if absent.
       Replace
+      # Create the table if absent, or append if it already exists.
       CreateAppend
 
+      # Returns the canonical ADBC option string for this ingestion mode.
       def option_value : String
         case self
         when .create?        then Options::INGEST_MODE_CREATE
@@ -100,6 +169,7 @@ module Arrow
         end
       end
 
+      # Parses a canonical `adbc.ingest.mode.*` string or shorthand (`"create"`, `"append"`, `"replace"`, `"create_append"`).
       def self.parse(value : String) : IngestMode
         case value.strip.downcase
         when Options::INGEST_MODE_CREATE, "create"
@@ -120,11 +190,22 @@ module Arrow
     end
 
     # Rich ADBC 1.1.0 exception carrying official status code, vendor code, and 5-byte SQLSTATE.
+    #
+    # ```
+    # err = Arrow::ADBC::Error.new(Arrow::ADBC::StatusCode::NOT_FOUND, "Table not found", sqlstate: "42P01")
+    # err.status          # => Arrow::ADBC::StatusCode::NOT_FOUND
+    # err.sqlstate_string # => "42P01"
+    # ```
     class Error < Arrow::Error
+      # Official ADBC `StatusCode` describing the error category.
       getter status : StatusCode
+      # Driver- or database-specific vendor error code (`0` if unset).
       getter vendor_code : Int32
+      # Raw 5-byte SQLSTATE code (all zero bytes if unset).
       getter sqlstate : StaticArray(UInt8, 5)
 
+      # Creates an `Arrow::ADBC::Error` with `status`, `message`, optional `vendor_code`,
+      # `sqlstate` (5-byte array or string), and underlying `cause`.
       def initialize(
         @status : StatusCode,
         message : String,
@@ -180,6 +261,7 @@ module Arrow
       end
     end
 
+    # Alias for `Arrow::ADBC::Error`.
     alias AdbcError = Error
   end
 end

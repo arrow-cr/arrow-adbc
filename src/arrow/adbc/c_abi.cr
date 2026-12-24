@@ -8,10 +8,14 @@ module Arrow
   module ADBC
     # Official Apache Arrow ADBC 1.1.0 C ABI struct definitions matching `adbc.h` v1.0.0 & v1.1.0.
     lib AdbcCABI
-      ADBC_VERSION_1_0_0                  =   1_000_000_i32
-      ADBC_VERSION_1_1_0                  =   1_001_000_i32
+      # ADBC 1.0.0 C ABI version constant (`1_000_000`).
+      ADBC_VERSION_1_0_0 = 1_000_000_i32
+      # ADBC 1.1.0 C ABI version constant (`1_001_000`).
+      ADBC_VERSION_1_1_0 = 1_001_000_i32
+      # Sentinel `vendor_code` indicating extended ADBC 1.1.0 error details are populated.
       ADBC_ERROR_VENDOR_CODE_PRIVATE_DATA = -2147483648_i32
 
+      # Key-value error detail entry (`struct AdbcErrorDetail` in `adbc.h` v1.1.0).
       struct CAdbcErrorDetail
         key : LibC::Char*
         value : UInt8*
@@ -29,21 +33,25 @@ module Arrow
         private_driver : Void*
       end
 
+      # Opaque C ABI database handle (`struct AdbcDatabase`).
       struct CAdbcDatabase
         private_data : Void*
         private_driver : CAdbcDriver*
       end
 
+      # Opaque C ABI connection handle (`struct AdbcConnection`).
       struct CAdbcConnection
         private_data : Void*
         private_driver : CAdbcDriver*
       end
 
+      # Opaque C ABI statement handle (`struct AdbcStatement`).
       struct CAdbcStatement
         private_data : Void*
         private_driver : CAdbcDriver*
       end
 
+      # Partition descriptors returned by `statement_execute_partitions` (`struct AdbcPartitions`).
       struct CAdbcPartitions
         num_partitions : LibC::SizeT
         partitions : UInt8**
@@ -158,6 +166,7 @@ module Arrow
         statement_set_option_int : (CAdbcStatement*, LibC::Char*, Int64, CAdbcError* -> UInt8)
       end
 
+      # Function pointer signature for ADBC driver entrypoints (`AdbcDriverInitFunc`).
       alias AdbcDriverInitFunc = (Int32, Void*, CAdbcError* -> UInt8)
     end
 
@@ -165,9 +174,16 @@ module Arrow
     # `FlightSqlDriver` registered natively as `"flight_sql"` and default) over
     # the official ADBC 1.1.0 C ABI (`CAdbcDriver`), with thread-safe handle
     # pinning and zero-copy Arrow C Data & C Stream Interface interchange.
+    #
+    # ```
+    # Arrow::ADBC::AdbcDriverBridge.register_driver("custom", MyDriver.new)
+    # client = Arrow::ADBC::CDriverClient.for_driver("custom")
+    # client.close
+    # ```
     module AdbcDriverBridge
       extend self
 
+      # Registry name for the built-in `FlightSqlDriver` (`"flight_sql"`).
       FLIGHT_SQL_DRIVER_NAME = "flight_sql"
 
       @@mutex = Sync::RWLock.new
@@ -191,22 +207,27 @@ module Arrow
         @@mutex.write { @@registered_drivers[name] = -> : Database { driver.new_database } }
       end
 
+      # Unregisters the driver named `name`, returning `true` if one was removed.
       def unregister_driver(name : String) : Bool
         @@mutex.write { @@registered_drivers.delete(name) != nil }
       end
 
+      # Returns the default driver name used by `#init_driver` when `driver_name` is `nil`.
       def default_driver_name : String
         @@mutex.read { @@default_driver_name }
       end
 
+      # Sets the default driver name used by `#init_driver` when `driver_name` is `nil`.
       def default_driver_name=(name : String) : Nil
         @@mutex.write { @@default_driver_name = name }
       end
 
+      # Returns the total number of currently pinned database, connection, and statement handles.
       def live_handles : Int32
         @@mutex.read { @@databases.size + @@connections.size + @@statements.size }
       end
 
+      # Returns the number of currently active C ABI driver instances.
       def live_drivers : Int32
         @@mutex.read { @@driver_factories.size }
       end
@@ -370,6 +391,7 @@ module Arrow
       # Driver / Database / Connection / Statement C ABI Callbacks
       # ------------------------------------------------------------------
 
+      # :nodoc:
       protected def driver_release(drv : AdbcCABI::CAdbcDriver*, _err : AdbcCABI::CAdbcError*) : UInt8
         unless drv.null?
           unless drv.value.private_data.null?
@@ -382,6 +404,7 @@ module Arrow
         StatusCode::OK.value
       end
 
+      # :nodoc:
       protected def database_new(db : AdbcCABI::CAdbcDatabase*, err : AdbcCABI::CAdbcError*) : UInt8
         return set_error(err, StatusCode::INVALID_ARGUMENT, "CAdbcDatabase* must not be NULL").value if db.null?
 
@@ -404,6 +427,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def database_set_option(
         db : AdbcCABI::CAdbcDatabase*,
         key : LibC::Char*,
@@ -420,6 +444,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def database_get_option(
         db : AdbcCABI::CAdbcDatabase*,
         key : LibC::Char*,
@@ -437,6 +462,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def database_init(db : AdbcCABI::CAdbcDatabase*, err : AdbcCABI::CAdbcError*) : UInt8
         handle = lookup_database(db) || return set_error(err, StatusCode::INVALID_STATE, "Database not allocated via DatabaseNew").value
         handle.init!
@@ -445,6 +471,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def database_release(db : AdbcCABI::CAdbcDatabase*, err : AdbcCABI::CAdbcError*) : UInt8
         return set_error(err, StatusCode::INVALID_ARGUMENT, "CAdbcDatabase* must not be NULL").value if db.null?
         return StatusCode::OK.value if db.value.private_data.null?
@@ -457,12 +484,14 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def connection_new(conn : AdbcCABI::CAdbcConnection*, err : AdbcCABI::CAdbcError*) : UInt8
         return set_error(err, StatusCode::INVALID_ARGUMENT, "CAdbcConnection* must not be NULL").value if conn.null?
         conn.value.private_data = Pointer(Void).null
         StatusCode::OK.value
       end
 
+      # :nodoc:
       protected def connection_set_option(
         conn : AdbcCABI::CAdbcConnection*,
         key : LibC::Char*,
@@ -477,6 +506,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def connection_get_option(
         conn : AdbcCABI::CAdbcConnection*,
         key : LibC::Char*,
@@ -494,6 +524,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def connection_init(
         conn : AdbcCABI::CAdbcConnection*,
         db : AdbcCABI::CAdbcDatabase*,
@@ -509,6 +540,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def connection_get_info(
         conn : AdbcCABI::CAdbcConnection*,
         info_codes : UInt32*,
@@ -530,6 +562,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def connection_get_objects(
         conn : AdbcCABI::CAdbcConnection*,
         depth : LibC::Int,
@@ -575,6 +608,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def connection_get_table_types(
         conn : AdbcCABI::CAdbcConnection*,
         out_stream : Arrow::ArrowCABI::ArrowArrayStream*,
@@ -589,6 +623,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def connection_get_table_schema(
         conn : AdbcCABI::CAdbcConnection*,
         catalog : LibC::Char*,
@@ -610,6 +645,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def connection_commit(conn : AdbcCABI::CAdbcConnection*, err : AdbcCABI::CAdbcError*) : UInt8
         handle = lookup_connection(conn) || return set_error(err, StatusCode::INVALID_STATE, "Connection not initialized").value
         handle.commit
@@ -618,6 +654,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def connection_rollback(conn : AdbcCABI::CAdbcConnection*, err : AdbcCABI::CAdbcError*) : UInt8
         handle = lookup_connection(conn) || return set_error(err, StatusCode::INVALID_STATE, "Connection not initialized").value
         handle.rollback
@@ -626,6 +663,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def connection_release(conn : AdbcCABI::CAdbcConnection*, err : AdbcCABI::CAdbcError*) : UInt8
         return set_error(err, StatusCode::INVALID_ARGUMENT, "CAdbcConnection* must not be NULL").value if conn.null?
         return StatusCode::OK.value if conn.value.private_data.null?
@@ -638,6 +676,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def statement_new(
         conn : AdbcCABI::CAdbcConnection*,
         stmt : AdbcCABI::CAdbcStatement*,
@@ -653,6 +692,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def statement_set_option(
         stmt : AdbcCABI::CAdbcStatement*,
         key : LibC::Char*,
@@ -667,6 +707,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def statement_get_option(
         stmt : AdbcCABI::CAdbcStatement*,
         key : LibC::Char*,
@@ -684,6 +725,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def statement_set_sql_query(
         stmt : AdbcCABI::CAdbcStatement*,
         query : LibC::Char*,
@@ -697,6 +739,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def statement_prepare(stmt : AdbcCABI::CAdbcStatement*, err : AdbcCABI::CAdbcError*) : UInt8
         handle = lookup_statement(stmt) || return set_error(err, StatusCode::INVALID_STATE, "Statement not initialized").value
         handle.prepare
@@ -705,6 +748,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def statement_bind(
         stmt : AdbcCABI::CAdbcStatement*,
         values : Arrow::ArrowCABI::ArrowArray*,
@@ -732,6 +776,7 @@ module Arrow
         end
       end
 
+      # :nodoc:
       protected def statement_bind_stream(
         stmt : AdbcCABI::CAdbcStatement*,
         stream : Arrow::ArrowCABI::ArrowArrayStream*,
@@ -752,6 +797,7 @@ module Arrow
         end
       end
 
+      # :nodoc:
       protected def statement_get_parameter_schema(
         stmt : AdbcCABI::CAdbcStatement*,
         out_schema : Arrow::ArrowCABI::ArrowSchema*,
@@ -765,6 +811,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def statement_execute_schema(
         stmt : AdbcCABI::CAdbcStatement*,
         out_schema : Arrow::ArrowCABI::ArrowSchema*,
@@ -778,6 +825,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def statement_execute_query(
         stmt : AdbcCABI::CAdbcStatement*,
         out_stream : Arrow::ArrowCABI::ArrowArrayStream*,
@@ -798,6 +846,7 @@ module Arrow
         set_exception(err, ex).value
       end
 
+      # :nodoc:
       protected def statement_release(stmt : AdbcCABI::CAdbcStatement*, err : AdbcCABI::CAdbcError*) : UInt8
         return set_error(err, StatusCode::INVALID_ARGUMENT, "CAdbcStatement* must not be NULL").value if stmt.null?
         return StatusCode::OK.value if stmt.value.private_data.null?
@@ -814,6 +863,7 @@ module Arrow
       # C Error Helpers
       # ------------------------------------------------------------------
 
+      # Invokes the `release` callback on a non-null `CAdbcError` if present.
       def release_c_error(err : AdbcCABI::CAdbcError*) : Nil
         return if err.null?
         cb = err.value.release
@@ -821,6 +871,7 @@ module Arrow
         cb.call(err)
       end
 
+      # :nodoc:
       protected def release_c_error_cb(err : AdbcCABI::CAdbcError*) : Void
         return if err.null?
         unless err.value.message.null?
@@ -830,11 +881,13 @@ module Arrow
         err.value.release = Proc(AdbcCABI::CAdbcError*, Void).new(Pointer(Void).null, Pointer(Void).null)
       end
 
+      # :nodoc:
       protected def set_exception(err : AdbcCABI::CAdbcError*, ex : Exception) : StatusCode
         adbc_ex = Error.from_exception(ex)
         set_error(err, adbc_ex.status, adbc_ex.message || adbc_ex.class.name, adbc_ex.vendor_code, adbc_ex.sqlstate)
       end
 
+      # :nodoc:
       protected def set_error(
         err : AdbcCABI::CAdbcError*,
         status : StatusCode,

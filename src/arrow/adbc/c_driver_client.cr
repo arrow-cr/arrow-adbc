@@ -25,6 +25,7 @@ module Arrow
     class ArrowCStreamReader
       include Arrow::BatchStream
 
+      # Imported `Arrow::Schema` of the C stream.
       getter schema : Arrow::Schema
 
       @c_stream : Arrow::ArrowCABI::ArrowArrayStream
@@ -32,6 +33,7 @@ module Arrow
       @eof = false
       @closed = Atomic(Bool).new(false)
 
+      # Takes ownership of `c_stream`, imports its schema, and decodes batches into `pool`.
       def initialize(
         c_stream : Arrow::ArrowCABI::ArrowArrayStream,
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -67,6 +69,7 @@ module Arrow
         Arrow::CDataInterface.release_stream(pointerof(@c_stream))
       end
 
+      # Releases the underlying C stream when the reader is garbage-collected.
       def finalize : Nil
         close
       end
@@ -90,7 +93,9 @@ module Arrow
     # end
     # ```
     class CDriverClient < Driver
+      # Negotiated ADBC C ABI version (`ADBC_VERSION_1_0_0` or `ADBC_VERSION_1_1_0`).
       getter version : Int32
+      # Memory pool used when importing Arrow data from the C driver.
       getter pool : Arrow::MemoryPool
 
       @driver : AdbcCABI::CAdbcDriver
@@ -181,6 +186,8 @@ module Arrow
         new(driver, version: version, pool: pool, dl_handle: Pointer(Void).null, owns_driver: true)
       end
 
+      # Wraps an initialized `CAdbcDriver` struct with the given ADBC `version`,
+      # memory `pool`, optional `dlopen` handle, and ownership flag.
       def initialize(
         @driver : AdbcCABI::CAdbcDriver,
         @version : Int32 = ADBC_VERSION_1_1_0,
@@ -190,11 +197,13 @@ module Arrow
       )
       end
 
+      # Returns a copy of the underlying `CAdbcDriver` function table.
       def driver : AdbcCABI::CAdbcDriver
         raise Error.new(StatusCode::INVALID_STATE, "CDriverClient is closed") if @closed.get
         @driver
       end
 
+      # Returns a pointer to the underlying `CAdbcDriver` function table.
       def driver_ptr : AdbcCABI::CAdbcDriver*
         raise Error.new(StatusCode::INVALID_STATE, "CDriverClient is closed") if @closed.get
         pointerof(@driver)
@@ -218,6 +227,7 @@ module Arrow
         end
       end
 
+      # Releases the underlying `CAdbcDriver` and closes any `dlopen` handle.
       def close : Nil
         return if @closed.swap(true)
         if @owns_driver
@@ -234,10 +244,12 @@ module Arrow
         end
       end
 
+      # Returns `true` if this client has been closed.
       def closed? : Bool
         @closed.get
       end
 
+      # Checks `status_code` from a C ABI call, releasing `err` and raising `Arrow::ADBC::Error` on failure.
       def self.check_status!(status_code : UInt8, err : AdbcCABI::CAdbcError*, context : String) : Nil
         return if status_code == StatusCode::OK.value
         status = StatusCode.from_value?(status_code) || StatusCode::UNKNOWN
@@ -258,12 +270,14 @@ module Arrow
 
     # ADBC database handle backed by a C ABI `CAdbcDatabase`.
     class CDatabase < Database
+      # Owning `CDriverClient` that allocated this database handle.
       getter client : CDriverClient
 
       @c_db : AdbcCABI::CAdbcDatabase
       @initialized = false
       @closed = Atomic(Bool).new(false)
 
+      # Allocates a new C ABI database handle via `DatabaseNew` on `client`.
       def initialize(@client : CDriverClient)
         @c_db = AdbcCABI::CAdbcDatabase.new
         @c_db.private_driver = @client.driver_ptr
@@ -275,6 +289,7 @@ module Arrow
         CDriverClient.check_status!(rc, pointerof(err), "DatabaseNew")
       end
 
+      # Returns a pointer to the underlying `CAdbcDatabase` struct.
       def c_database_ptr : AdbcCABI::CAdbcDatabase*
         raise Error.new(StatusCode::INVALID_STATE, "CDatabase is closed") if @closed.get
         pointerof(@c_db)
@@ -346,6 +361,7 @@ module Arrow
         AdbcDriverBridge.release_c_error(pointerof(err))
       end
 
+      # Returns `true` if this database handle has been closed.
       def closed? : Bool
         @closed.get
       end
@@ -353,11 +369,13 @@ module Arrow
 
     # ADBC connection handle backed by a C ABI `CAdbcConnection`.
     class CConnection < Connection
+      # Parent `CDatabase` handle.
       getter database : CDatabase
 
       @c_conn : AdbcCABI::CAdbcConnection
       @closed = Atomic(Bool).new(false)
 
+      # Allocates and initializes a new C ABI connection handle against `database`.
       def initialize(@database : CDatabase)
         @c_conn = AdbcCABI::CAdbcConnection.new
         @c_conn.private_driver = @database.client.driver_ptr
@@ -384,15 +402,18 @@ module Arrow
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionInit")
       end
 
+      # Returns a pointer to the underlying `CAdbcConnection` struct.
       def c_connection_ptr : AdbcCABI::CAdbcConnection*
         raise Error.new(StatusCode::INVALID_STATE, "CConnection is closed") if @closed.get
         pointerof(@c_conn)
       end
 
+      # Returns the owning `CDriverClient`.
       def client : CDriverClient
         @database.client
       end
 
+      # Returns the `Arrow::MemoryPool` from `#client`.
       def memory_pool : Arrow::MemoryPool
         @database.client.pool
       end
@@ -411,6 +432,7 @@ module Arrow
         CStatement.new(self)
       end
 
+      # Fetches driver and vendor metadata via C ABI `ConnectionGetInfo`.
       def get_info(info_codes : Array(UInt32)? = nil) : Arrow::BatchStream
         ensure_open!
         fn = client.driver.connection_get_info
@@ -430,6 +452,7 @@ module Arrow
         ArrowCStreamReader.new(c_stream, memory_pool)
       end
 
+      # Fetches catalog, schema, table, and column metadata via C ABI `ConnectionGetObjects`.
       def get_objects(
         depth : ObjectDepth = ObjectDepth::All,
         catalog : String? = nil,
@@ -505,6 +528,7 @@ module Arrow
         end
       end
 
+      # Commits the active transaction via C ABI `ConnectionCommit`.
       def commit : Nil
         ensure_open!
         fn = client.driver.connection_commit
@@ -514,6 +538,7 @@ module Arrow
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionCommit")
       end
 
+      # Rolls back the active transaction via C ABI `ConnectionRollback`.
       def rollback : Nil
         ensure_open!
         fn = client.driver.connection_rollback
@@ -533,6 +558,7 @@ module Arrow
         AdbcDriverBridge.release_c_error(pointerof(err))
       end
 
+      # Returns `true` if this connection has been closed.
       def closed? : Bool
         @closed.get
       end
@@ -544,11 +570,13 @@ module Arrow
 
     # ADBC statement handle backed by a C ABI `CAdbcStatement`.
     class CStatement < Statement
+      # Parent `CConnection`.
       getter connection : CConnection
 
       @c_stmt : AdbcCABI::CAdbcStatement
       @closed = Atomic(Bool).new(false)
 
+      # Allocates a new C ABI statement handle via `StatementNew` on `connection`.
       def initialize(@connection : CConnection)
         @c_stmt = AdbcCABI::CAdbcStatement.new
         @c_stmt.private_driver = @connection.client.driver_ptr
@@ -559,6 +587,7 @@ module Arrow
         CDriverClient.check_status!(rc, pointerof(err), "StatementNew")
       end
 
+      # Returns the `Arrow::MemoryPool` from `#connection`.
       def memory_pool : Arrow::MemoryPool
         @connection.memory_pool
       end
@@ -609,6 +638,7 @@ module Arrow
         nil
       end
 
+      # Returns the result `Arrow::Schema` via ADBC 1.1.0 `StatementExecuteSchema`.
       def execute_schema : Arrow::Schema
         ensure_open!
         if @connection.client.version >= ADBC_VERSION_1_1_0

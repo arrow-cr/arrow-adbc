@@ -26,8 +26,10 @@ module Arrow
     # end
     # ```
     class FlightSqlDriver < Driver
+      # Memory pool passed to opened databases and connections.
       getter pool : Arrow::MemoryPool
 
+      # Creates a `FlightSqlDriver` using `pool`.
       def initialize(@pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
       end
 
@@ -45,7 +47,9 @@ module Arrow
 
     # ADBC database handle storing Arrow Flight SQL connection configuration.
     class FlightSqlDatabase < Database
+      # Memory pool used by connections opened from this database.
       getter pool : Arrow::MemoryPool
+      # Configured string options on this database handle.
       getter options : Hash(String, String)
 
       @mutex = Sync::RWLock.new
@@ -57,6 +61,7 @@ module Arrow
       @initialized = false
       @closed = false
 
+      # Creates an uninitialized `FlightSqlDatabase` using `pool`.
       def initialize(@pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
         @options = {} of String => String
       end
@@ -155,6 +160,7 @@ module Arrow
         @mutex.write { @closed = true }
       end
 
+      # Returns `true` if this database handle has been closed.
       def closed? : Bool
         @mutex.read { @closed }
       end
@@ -185,7 +191,9 @@ module Arrow
 
     # ADBC connection handle wrapping a live `Arrow::FlightSql::Client`.
     class FlightSqlConnection < Connection
+      # Parent `FlightSqlDatabase` that opened this connection.
       getter database : FlightSqlDatabase
+      # Underlying `Arrow::FlightSql::Client`.
       getter client : Arrow::FlightSql::Client
 
       @mutex = Sync::RWLock.new
@@ -193,13 +201,16 @@ module Arrow
       @autocommit = true
       @closed = Atomic(Bool).new(false)
 
+      # Creates a `FlightSqlConnection` backed by `database` and `client`.
       def initialize(@database : FlightSqlDatabase, @client : Arrow::FlightSql::Client)
       end
 
+      # Returns the `Arrow::MemoryPool` associated with `#client`.
       def memory_pool : Arrow::MemoryPool
         @client.pool
       end
 
+      # Returns `true` when autocommit mode is enabled on this connection.
       def autocommit? : Bool
         @mutex.read { @autocommit }
       end
@@ -219,6 +230,7 @@ module Arrow
         end
       end
 
+      # Returns the value of connection option `key`, or `nil` if unset.
       def get_option(key : String) : String?
         ensure_open!
         @mutex.read { @options[key]? }
@@ -229,6 +241,7 @@ module Arrow
         FlightSqlStatement.new(self)
       end
 
+      # Fetches server and driver capability metadata via Flight SQL `GetSqlInfo`.
       def get_info(info_codes : Array(UInt32)? = nil) : Arrow::BatchStream
         ensure_open!
         begin
@@ -250,6 +263,7 @@ module Arrow
         end
       end
 
+      # Fetches the catalog/schema/table/column hierarchy via Flight SQL metadata RPCs.
       def get_objects(
         depth : ObjectDepth = ObjectDepth::All,
         catalog : String? = nil,
@@ -373,6 +387,7 @@ module Arrow
         @client.close
       end
 
+      # Returns `true` if this connection has been closed.
       def closed? : Bool
         @closed.get
       end
@@ -452,6 +467,7 @@ module Arrow
     # ADBC statement handle executing queries, prepared statements, and `DoPut` ingest
     # over an Arrow Flight SQL connection.
     class FlightSqlStatement < Statement
+      # Parent `FlightSqlConnection`.
       getter connection : FlightSqlConnection
 
       @mutex = Sync::Mutex.new
@@ -462,9 +478,11 @@ module Arrow
       @bound_stream : Arrow::BatchStream? = nil
       @closed = Atomic(Bool).new(false)
 
+      # Creates a `FlightSqlStatement` bound to `connection`.
       def initialize(@connection : FlightSqlConnection)
       end
 
+      # Returns the `Arrow::MemoryPool` from `#connection`.
       def memory_pool : Arrow::MemoryPool
         @connection.memory_pool
       end
@@ -488,6 +506,7 @@ module Arrow
         @mutex.synchronize { @options[key] = value }
       end
 
+      # Returns the value of statement option `key`, or `nil` if unset.
       def get_option(key : String) : String?
         ensure_open!
         @mutex.synchronize { @options[key]? }
@@ -512,6 +531,7 @@ module Arrow
         end
       end
 
+      # Returns the bound-parameter `Arrow::Schema` for a prepared statement.
       def parameter_schema : Arrow::Schema
         ensure_open!
         prep = @mutex.synchronize { @prepared }
