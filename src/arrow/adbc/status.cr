@@ -7,7 +7,7 @@ require "arrow-flight-sql"
 module Arrow
   module ADBC
     # Shard version of `arrow-adbc`.
-    VERSION = "1.0.1"
+    VERSION = "1.0.2"
     # Apache Arrow ADBC specification version implemented by this shard.
     ADBC_VERSION = "1.1.0"
 
