@@ -115,12 +115,10 @@ private class InMemoryFlightSqlService
     build_orders_stream(min_id)
   end
 
-  def do_put_fallback(
-    descriptor : Arrow::Flight::FlightDescriptor,
-    schema : Arrow::Schema,
-    batches : Array(Arrow::RecordBatch),
-  ) : Arrow::Flight::PutResult
-    tname = descriptor.path.empty? ? "uploaded" : descriptor.path.join(".")
+  def do_put_statement_ingest(cmd : Arrow::FlightSql::CommandStatementIngest, reader : Arrow::Flight::FlightDataReader) : Int64
+    tname = cmd.table
+    schema = reader.schema
+    batches = reader.collect_batches
     total_rows = batches.sum(&.row_count).to_i64
     @mutex.synchronize do
       if old = @ingested_tables[tname]?
@@ -128,7 +126,7 @@ private class InMemoryFlightSqlService
       end
       @ingested_tables[tname] = {schema, batches}
     end
-    Arrow::Flight::PutResult.new("rows=#{total_rows}".to_slice)
+    total_rows
   end
 
   def do_get_catalogs(cmd : Arrow::FlightSql::CommandGetCatalogs) : Arrow::BatchStream
@@ -170,16 +168,11 @@ private class InMemoryFlightSqlService
     Arrow::SingleBatchStream.new(schema, batch)
   end
 
-  def do_get_sql_info(cmd : Arrow::FlightSql::CommandGetSqlInfo) : Arrow::BatchStream
-    schema = Arrow::FlightSql::FlightSqlSchemas.get_sql_info
-    batch = Arrow::RecordBatch.new(schema, [
-      Arrow::UInt32Array.from_values([
-        Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_NAME,
-        Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_VERSION,
-      ], pool: @pool).as(Arrow::ColumnArray),
-      Arrow::Utf8ViewArray.from_values(["ArrowDemoSQL", "0.1.0"], pool: @pool).as(Arrow::ColumnArray),
-    ])
-    Arrow::SingleBatchStream.new(schema, batch)
+  def sql_info : Hash(UInt32, Arrow::FlightSql::InfoValue)
+    {
+      Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_NAME    => "ArrowDemoSQL",
+      Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_VERSION => "0.1.0",
+    } of UInt32 => Arrow::FlightSql::InfoValue
   end
 
   def release : Nil
@@ -577,6 +570,11 @@ describe "Arrow::ADBC" do
             c_client.close
             server.stop
             service.release
+          end
+          # `stop` does not wait for handlers, and the client left while one was sending
+          deadline = Time.instant + 10.seconds
+          while server_pool.used_bytes > 0 && Time.instant < deadline
+            sleep 1.millisecond
           end
 
           Arrow::ADBC::AdbcDriverBridge.live_handles.should eq(0)

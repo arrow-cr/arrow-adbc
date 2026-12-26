@@ -2,6 +2,7 @@ require "arrow-ffi"
 require "./status"
 require "./driver"
 require "./c_abi"
+require "./c_stream_reader"
 
 module Arrow
   module ADBC
@@ -17,62 +18,6 @@ module Arrow
       fun dlsym(handle : Void*, symbol : LibC::Char*) : Void*
       fun dlclose(handle : Void*) : LibC::Int
       fun dlerror : LibC::Char*
-    end
-
-    # Pull-based `Arrow::BatchStream` wrapping an owned Arrow C Stream
-    # Interface `ArrowArrayStream`. Streams batches lazily via `CDataInterface`
-    # and guarantees deterministic `release_stream` on completion or early close.
-    class ArrowCStreamReader
-      include Arrow::BatchStream
-
-      # Imported `Arrow::Schema` of the C stream.
-      getter schema : Arrow::Schema
-
-      @c_stream : Arrow::ArrowCABI::ArrowArrayStream
-      @pool : Arrow::MemoryPool
-      @eof = false
-      @closed = Atomic(Bool).new(false)
-
-      # Takes ownership of `c_stream`, imports its schema, and decodes batches into `pool`.
-      def initialize(
-        c_stream : Arrow::ArrowCABI::ArrowArrayStream,
-        @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-      )
-        @c_stream = c_stream
-        @schema = begin
-          Arrow::CDataInterface.import_stream_schema(pointerof(@c_stream))
-        rescue ex
-          close
-          raise Error.from_exception(ex)
-        end
-      end
-
-      def next_batch : Arrow::RecordBatch?
-        return nil if @eof || @closed.get
-
-        begin
-          batch = Arrow::CDataInterface.import_stream_next(pointerof(@c_stream), @schema, @pool)
-          if batch
-            return batch
-          end
-          @eof = true
-          close
-          nil
-        rescue ex
-          close
-          raise Error.from_exception(ex)
-        end
-      end
-
-      def close : Nil
-        return if @closed.swap(true)
-        Arrow::CDataInterface.release_stream(pointerof(@c_stream))
-      end
-
-      # Releases the underlying C stream when the reader is garbage-collected.
-      def finalize : Nil
-        close
-      end
     end
 
     # ADBC 1.1.0 C driver client capable of loading and invoking any C ABI
@@ -238,10 +183,8 @@ module Arrow
             AdbcDriverBridge.release_c_error(pointerof(err))
           end
         end
-        unless @dl_handle.null?
-          LibAdbcDL.dlclose(@dl_handle)
-          @dl_handle = Pointer(Void).null
-        end
+        # The library stays loaded: result streams that outlive the client still call into it,
+        # possibly from a finalizer, and drivers written in Go cannot be unloaded at all.
       end
 
       # Returns `true` if this client has been closed.
@@ -265,6 +208,44 @@ module Arrow
           AdbcDriverBridge.release_c_error(err)
         end
         raise Error.new(status, msg, vendor_code, sqlstate)
+      end
+
+      # The zero-terminated form of `value`, or a null pointer for `nil`. A driver would silently
+      # ignore everything after a zero byte in it: possibly the condition of a DELETE.
+      protected def self.c_string(value : String?, name : String) : LibC::Char*
+        return Pointer(LibC::Char).null unless value
+        raise Error.new(StatusCode::INVALID_ARGUMENT, "The #{name} contains a zero byte") if value.to_slice.includes?(0_u8)
+        value.to_unsafe
+      end
+
+      # Returns the string option which the block has the driver write into a buffer of the given
+      # length, or `nil` if the driver does not know it.
+      protected def self.read_option(context : String, & : LibC::Char*, LibC::SizeT*, AdbcCABI::CAdbcError* -> UInt8) : String?
+        stack = uninitialized UInt8[256]
+        buffer = stack.to_slice
+        loop do
+          length = LibC::SizeT.new(buffer.size)
+          err = AdbcCABI::CAdbcError.new
+          rc = yield buffer.to_unsafe.as(LibC::Char*), pointerof(length), pointerof(err)
+          if rc == StatusCode::NOT_FOUND.value
+            AdbcDriverBridge.release_c_error(pointerof(err))
+            return nil
+          end
+          check_status!(rc, pointerof(err), context)
+          if length > Int32::MAX
+            raise Error.new(StatusCode::INVALID_DATA, "#{context}: an option of #{length} bytes is too long")
+          end
+          # The length includes the terminating zero
+          return length > 0 ? String.new(buffer[0, length.to_i32 - 1]) : "" if length <= buffer.size
+          buffer = Bytes.new(length.to_i32)
+        end
+      end
+
+      # Wraps a stream returned by the driver, whose own errors its reader raises.
+      protected def reader(stream : Arrow::ArrowCABI::ArrowArrayStream) : ArrowCStreamReader
+        source = @driver.error_from_array_stream if @version >= ADBC_VERSION_1_1_0
+        source = nil if source && source.pointer.null?
+        ArrowCStreamReader.new(stream, @pool, source)
       end
     end
 
@@ -300,7 +281,7 @@ module Arrow
         fn = @client.driver.database_set_option
         raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement DatabaseSetOption") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
-        rc = fn.call(pointerof(@c_db), key.to_unsafe, value.to_unsafe, pointerof(err))
+        rc = fn.call(pointerof(@c_db), CDriverClient.c_string(key, "option name"), CDriverClient.c_string(value, "option value"), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "DatabaseSetOption")
       end
 
@@ -309,23 +290,9 @@ module Arrow
         return nil unless @client.version >= ADBC_VERSION_1_1_0
         fn = @client.driver.database_get_option
         return nil if fn.pointer.null?
-        stack_buf = uninitialized UInt8[256]
-        len = 256_u64
-        err = AdbcCABI::CAdbcError.new
-        rc = fn.call(pointerof(@c_db), key.to_unsafe, stack_buf.to_unsafe.as(LibC::Char*), pointerof(len), pointerof(err))
-        if rc == StatusCode::NOT_FOUND.value
-          AdbcDriverBridge.release_c_error(pointerof(err))
-          return nil
+        CDriverClient.read_option("DatabaseGetOption") do |buffer, length, err|
+          fn.call(pointerof(@c_db), CDriverClient.c_string(key, "option name"), buffer, length, err)
         end
-        CDriverClient.check_status!(rc, pointerof(err), "DatabaseGetOption")
-        if len > 256_u64
-          buf = Bytes.new(len.to_i32)
-          err2 = AdbcCABI::CAdbcError.new
-          rc2 = fn.call(pointerof(@c_db), key.to_unsafe, buf.to_unsafe.as(LibC::Char*), pointerof(len), pointerof(err2))
-          CDriverClient.check_status!(rc2, pointerof(err2), "DatabaseGetOption")
-          return len > 0 ? String.new(buf.to_unsafe, len.to_i32 - 1) : ""
-        end
-        len > 0 ? String.new(stack_buf.to_unsafe, len.to_i32 - 1) : ""
       end
 
       def init! : Nil
@@ -341,14 +308,7 @@ module Arrow
 
       def connect(options : Hash(String, String) = {} of String => String) : CConnection
         init! unless @initialized
-        conn = CConnection.new(self)
-        begin
-          options.each { |k, v| conn.set_option(k, v) }
-          conn
-        rescue ex
-          conn.close rescue nil
-          raise ex
-        end
+        CConnection.new(self, options)
       end
 
       def close : Nil
@@ -373,10 +333,11 @@ module Arrow
       getter database : CDatabase
 
       @c_conn : AdbcCABI::CAdbcConnection
+      @autocommit = true
       @closed = Atomic(Bool).new(false)
 
       # Allocates and initializes a new C ABI connection handle against `database`.
-      def initialize(@database : CDatabase)
+      def initialize(@database : CDatabase, options : Hash(String, String) = {} of String => String)
         @c_conn = AdbcCABI::CAdbcConnection.new
         @c_conn.private_driver = @database.client.driver_ptr
         drv = @database.client.driver
@@ -387,19 +348,17 @@ module Arrow
         rc = new_fn.call(pointerof(@c_conn), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionNew")
 
-        init_fn = drv.connection_init
-        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionInit") if init_fn.pointer.null?
-        err = AdbcCABI::CAdbcError.new
-        rc = init_fn.call(pointerof(@c_conn), @database.c_database_ptr, pointerof(err))
-        if rc != StatusCode::OK.value
-          rel_fn = drv.connection_release
-          unless rel_fn.pointer.null?
-            rel_err = AdbcCABI::CAdbcError.new
-            rel_fn.call(pointerof(@c_conn), pointerof(rel_err))
-            AdbcDriverBridge.release_c_error(pointerof(rel_err))
-          end
+        begin
+          options.each { |k, v| set_option(k, v) }
+          init_fn = drv.connection_init
+          raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionInit") if init_fn.pointer.null?
+          err = AdbcCABI::CAdbcError.new
+          rc = init_fn.call(pointerof(@c_conn), @database.c_database_ptr, pointerof(err))
+          CDriverClient.check_status!(rc, pointerof(err), "ConnectionInit")
+        rescue ex
+          close
+          raise ex
         end
-        CDriverClient.check_status!(rc, pointerof(err), "ConnectionInit")
       end
 
       # Returns a pointer to the underlying `CAdbcConnection` struct.
@@ -423,8 +382,25 @@ module Arrow
         fn = client.driver.connection_set_option
         raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionSetOption") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
-        rc = fn.call(pointerof(@c_conn), key.to_unsafe, value.to_unsafe, pointerof(err))
+        rc = fn.call(pointerof(@c_conn), CDriverClient.c_string(key, "option name"), CDriverClient.c_string(value, "option value"), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionSetOption")
+        @autocommit = Options.boolean(key, value) if key == Options::CONNECTION_AUTOCOMMIT
+      end
+
+      # Returns the value of an option via ADBC 1.1.0 `ConnectionGetOption`.
+      def get_option(key : String) : String?
+        ensure_open!
+        return nil unless client.version >= ADBC_VERSION_1_1_0
+        fn = client.driver.connection_get_option
+        return nil if fn.pointer.null?
+        CDriverClient.read_option("ConnectionGetOption") do |buffer, length, err|
+          fn.call(pointerof(@c_conn), CDriverClient.c_string(key, "option name"), buffer, length, err)
+        end
+      end
+
+      # Autocommit mode as last set. It is enabled on new connections.
+      def autocommit? : Bool
+        @autocommit
       end
 
       def new_statement : CStatement
@@ -449,7 +425,7 @@ module Arrow
         end
         rc = fn.call(pointerof(@c_conn), codes_ptr, codes_len, pointerof(c_stream), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionGetInfo")
-        ArrowCStreamReader.new(c_stream, memory_pool)
+        client.reader(c_stream)
       end
 
       # Fetches catalog, schema, table, and column metadata via C ABI `ConnectionGetObjects`.
@@ -470,7 +446,7 @@ module Arrow
         if tt = table_types
           unless tt.empty?
             ptrs = Array(LibC::Char*).new(tt.size + 1)
-            tt.each { |s| ptrs << s.to_unsafe }
+            tt.each { |s| ptrs << CDriverClient.c_string(s, "table_types") }
             ptrs << Pointer(LibC::Char).null
             type_ptrs = ptrs
             types_c_ptr = ptrs.to_unsafe
@@ -482,17 +458,54 @@ module Arrow
         rc = fn.call(
           pointerof(@c_conn),
           depth.value,
-          catalog ? catalog.to_unsafe : Pointer(LibC::Char).null,
-          db_schema ? db_schema.to_unsafe : Pointer(LibC::Char).null,
-          table_name ? table_name.to_unsafe : Pointer(LibC::Char).null,
+          CDriverClient.c_string(catalog, "catalog"),
+          CDriverClient.c_string(db_schema, "db_schema"),
+          CDriverClient.c_string(table_name, "table_name"),
           types_c_ptr,
-          column_name ? column_name.to_unsafe : Pointer(LibC::Char).null,
+          CDriverClient.c_string(column_name, "column_name"),
           pointerof(c_stream),
           pointerof(err),
         )
         _ = type_ptrs
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionGetObjects")
-        ArrowCStreamReader.new(c_stream, memory_pool)
+        client.reader(c_stream)
+      end
+
+      # Fetches statistics via C ABI `ConnectionGetStatistics`, which ADBC 1.0.0 drivers lack.
+      def get_statistics(
+        catalog : String? = nil,
+        db_schema : String? = nil,
+        table_name : String? = nil,
+        approximate : Bool = false,
+      ) : Arrow::BatchStream
+        ensure_open!
+        fn = client.driver.connection_get_statistics
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionGetStatistics") if fn.pointer.null?
+        c_stream = Arrow::ArrowCABI::ArrowArrayStream.new
+        err = AdbcCABI::CAdbcError.new
+        rc = fn.call(
+          pointerof(@c_conn),
+          CDriverClient.c_string(catalog, "catalog"),
+          CDriverClient.c_string(db_schema, "db_schema"),
+          CDriverClient.c_string(table_name, "table_name"),
+          approximate ? 1_u8 : 0_u8,
+          pointerof(c_stream),
+          pointerof(err),
+        )
+        CDriverClient.check_status!(rc, pointerof(err), "ConnectionGetStatistics")
+        client.reader(c_stream)
+      end
+
+      # Fetches the names of driver-specific statistics via C ABI `ConnectionGetStatisticNames`.
+      def get_statistic_names : Arrow::BatchStream
+        ensure_open!
+        fn = client.driver.connection_get_statistic_names
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionGetStatisticNames") if fn.pointer.null?
+        c_stream = Arrow::ArrowCABI::ArrowArrayStream.new
+        err = AdbcCABI::CAdbcError.new
+        rc = fn.call(pointerof(@c_conn), pointerof(c_stream), pointerof(err))
+        CDriverClient.check_status!(rc, pointerof(err), "ConnectionGetStatisticNames")
+        client.reader(c_stream)
       end
 
       def get_table_types : Arrow::BatchStream
@@ -503,7 +516,7 @@ module Arrow
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_conn), pointerof(c_stream), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "ConnectionGetTableTypes")
-        ArrowCStreamReader.new(c_stream, memory_pool)
+        client.reader(c_stream)
       end
 
       def get_table_schema(catalog : String?, db_schema : String?, table_name : String) : Arrow::Schema
@@ -514,9 +527,9 @@ module Arrow
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(
           pointerof(@c_conn),
-          catalog ? catalog.to_unsafe : Pointer(LibC::Char).null,
-          db_schema ? db_schema.to_unsafe : Pointer(LibC::Char).null,
-          table_name.to_unsafe,
+          CDriverClient.c_string(catalog, "catalog"),
+          CDriverClient.c_string(db_schema, "db_schema"),
+          CDriverClient.c_string(table_name, "table_name"),
           pointerof(c_schema),
           pointerof(err),
         )
@@ -526,6 +539,29 @@ module Arrow
         ensure
           Arrow::CDataInterface.release_schema(pointerof(c_schema))
         end
+      end
+
+      # Reads a partition of a result, as returned by `CStatement#execute_partitions`, via C ABI
+      # `ConnectionReadPartition`.
+      def read_partition(partition : Bytes) : Arrow::BatchStream
+        ensure_open!
+        fn = client.driver.connection_read_partition
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionReadPartition") if fn.pointer.null?
+        c_stream = Arrow::ArrowCABI::ArrowArrayStream.new
+        err = AdbcCABI::CAdbcError.new
+        rc = fn.call(pointerof(@c_conn), partition.to_unsafe, LibC::SizeT.new(partition.size), pointerof(c_stream), pointerof(err))
+        CDriverClient.check_status!(rc, pointerof(err), "ConnectionReadPartition")
+        client.reader(c_stream)
+      end
+
+      # Cancels the metadata request in progress via ADBC 1.1.0 `ConnectionCancel`.
+      def cancel : Nil
+        ensure_open!
+        fn = client.driver.connection_cancel if client.version >= ADBC_VERSION_1_1_0
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement ConnectionCancel") if fn.nil? || fn.pointer.null?
+        err = AdbcCABI::CAdbcError.new
+        rc = fn.call(pointerof(@c_conn), pointerof(err))
+        CDriverClient.check_status!(rc, pointerof(err), "ConnectionCancel")
       end
 
       # Commits the active transaction via C ABI `ConnectionCommit`.
@@ -597,8 +633,46 @@ module Arrow
         fn = @connection.client.driver.statement_set_option
         raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementSetOption") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
-        rc = fn.call(pointerof(@c_stmt), key.to_unsafe, value.to_unsafe, pointerof(err))
+        rc = fn.call(pointerof(@c_stmt), CDriverClient.c_string(key, "option name"), CDriverClient.c_string(value, "option value"), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "StatementSetOption")
+      end
+
+      # Returns the value of an option via ADBC 1.1.0 `StatementGetOption`.
+      def get_option(key : String) : String?
+        ensure_open!
+        return nil unless @connection.client.version >= ADBC_VERSION_1_1_0
+        fn = @connection.client.driver.statement_get_option
+        return nil if fn.pointer.null?
+        CDriverClient.read_option("StatementGetOption") do |buffer, length, err|
+          fn.call(pointerof(@c_stmt), CDriverClient.c_string(key, "option name"), buffer, length, err)
+        end
+      end
+
+      # Sets a serialized Substrait plan as the query via C ABI `StatementSetSubstraitPlan`.
+      def substrait_plan=(plan : Bytes) : Nil
+        ensure_open!
+        fn = @connection.client.driver.statement_set_substrait_plan
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementSetSubstraitPlan") if fn.pointer.null?
+        err = AdbcCABI::CAdbcError.new
+        rc = fn.call(pointerof(@c_stmt), plan.to_unsafe, LibC::SizeT.new(plan.size), pointerof(err))
+        CDriverClient.check_status!(rc, pointerof(err), "StatementSetSubstraitPlan")
+      end
+
+      # Returns the schema of the parameters of a prepared statement via C ABI
+      # `StatementGetParameterSchema`.
+      def parameter_schema : Arrow::Schema
+        ensure_open!
+        fn = @connection.client.driver.statement_get_parameter_schema
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementGetParameterSchema") if fn.pointer.null?
+        c_schema = Arrow::ArrowCABI::ArrowSchema.new
+        err = AdbcCABI::CAdbcError.new
+        rc = fn.call(pointerof(@c_stmt), pointerof(c_schema), pointerof(err))
+        CDriverClient.check_status!(rc, pointerof(err), "StatementGetParameterSchema")
+        begin
+          Arrow::CDataInterface.import_schema(pointerof(c_schema))
+        ensure
+          Arrow::CDataInterface.release_schema(pointerof(c_schema))
+        end
       end
 
       def sql_query=(sql : String) : Nil
@@ -606,7 +680,7 @@ module Arrow
         fn = @connection.client.driver.statement_set_sql_query
         raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementSetSqlQuery") if fn.pointer.null?
         err = AdbcCABI::CAdbcError.new
-        rc = fn.call(pointerof(@c_stmt), sql.to_unsafe, pointerof(err))
+        rc = fn.call(pointerof(@c_stmt), CDriverClient.c_string(sql, "query"), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "StatementSetSqlQuery")
       end
 
@@ -690,7 +764,7 @@ module Arrow
         err = AdbcCABI::CAdbcError.new
         rc = fn.call(pointerof(@c_stmt), pointerof(c_stream), pointerof(rows_affected), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "StatementExecuteQuery")
-        reader = ArrowCStreamReader.new(c_stream, @connection.memory_pool)
+        reader = @connection.client.reader(c_stream)
         ExecuteResult.new(reader, rows_affected)
       end
 
@@ -703,6 +777,42 @@ module Arrow
         rc = fn.call(pointerof(@c_stmt), Pointer(Arrow::ArrowCABI::ArrowArrayStream).null, pointerof(rows_affected), pointerof(err))
         CDriverClient.check_status!(rc, pointerof(err), "StatementExecuteQuery(update)")
         rows_affected
+      end
+
+      # Executes the query without fetching its result, and returns descriptors of the partitions
+      # which any connection to the same database can read, via C ABI `StatementExecutePartitions`.
+      def execute_partitions : PartitionedResult
+        ensure_open!
+        fn = @connection.client.driver.statement_execute_partitions
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementExecutePartitions") if fn.pointer.null?
+        c_schema = Arrow::ArrowCABI::ArrowSchema.new
+        c_partitions = AdbcCABI::CAdbcPartitions.new
+        rows_affected = -1_i64
+        err = AdbcCABI::CAdbcError.new
+        rc = fn.call(pointerof(@c_stmt), pointerof(c_schema), pointerof(c_partitions), pointerof(rows_affected), pointerof(err))
+        CDriverClient.check_status!(rc, pointerof(err), "StatementExecutePartitions")
+        begin
+          partitions = Array.new(c_partitions.num_partitions.to_i32) do |index|
+            Bytes.new(c_partitions.partitions[index], c_partitions.partition_lengths[index].to_i32).dup
+          end
+          # Drivers may leave the schema out if they do not know it
+          schema = c_schema.release.pointer.null? ? Arrow::Schema.new([] of Arrow::Field) : Arrow::CDataInterface.import_schema(pointerof(c_schema))
+          PartitionedResult.new(schema, partitions, rows_affected)
+        ensure
+          Arrow::CDataInterface.release_schema(pointerof(c_schema))
+          c_partitions.release.call(pointerof(c_partitions)) unless c_partitions.release.pointer.null?
+        end
+      end
+
+      # Cancels the execution in progress, or the stream of its result, via ADBC 1.1.0
+      # `StatementCancel`. Unlike other methods, it is meant to be called concurrently with them.
+      def cancel : Nil
+        ensure_open!
+        fn = @connection.client.driver.statement_cancel if @connection.client.version >= ADBC_VERSION_1_1_0
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Driver does not implement StatementCancel") if fn.nil? || fn.pointer.null?
+        err = AdbcCABI::CAdbcError.new
+        rc = fn.call(pointerof(@c_stmt), pointerof(err))
+        CDriverClient.check_status!(rc, pointerof(err), "StatementCancel")
       end
 
       def close : Nil

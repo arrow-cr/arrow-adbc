@@ -1,9 +1,12 @@
+require "base64"
 require "uri"
 require "openssl"
 require "sync"
 require "arrow-flight-sql"
 require "./status"
 require "./driver"
+require "./flight_sql_connection"
+require "./flight_sql_statement"
 
 module Arrow
   module ADBC
@@ -14,7 +17,15 @@ module Arrow
     # - `"uri"`: e.g. `"grpc://127.0.0.1:8815"`, `"grpc+tcp://..."`, `"grpc+tls://..."`, `"http://..."`, `"https://..."`
     # - `"token"`: Bearer authentication token
     # - `"authorization"` / `"adbc.flight.sql.authorization_header"`: raw `Authorization` header value
+    # - `"username"` / `"password"`: exchanged for a token in a handshake, or sent as Basic
+    #   authentication if the server does not support handshakes
     # - `"adbc.flight.sql.rpc.call_header.<name>"`: custom gRPC call headers
+    # - `"adbc.flight.sql.client_option.*"`: TLS (root and client certificates, verification),
+    #   authority and message size, see `Options`
+    # - `"adbc.flight.sql.rpc.timeout_seconds.*"`: `connect`, `query`, `update` and `fetch` timeouts,
+    #   none except for `connect` by default
+    #
+    # Results are fetched from the locations their endpoints name.
     #
     # ```
     # driver = Arrow::ADBC::FlightSqlDriver.new
@@ -58,6 +69,11 @@ module Arrow
       @use_tls : Bool = false
       @auth_token : String? = nil
       @headers = {} of String => String
+      @basic_login : {String, String}? = nil
+      @tls_context : OpenSSL::SSL::Context::Client? = nil
+      @timeouts = {} of String => Time::Span?
+      @connect_timeout : Time::Span? = nil
+      @max_message_bytes : Int32? = nil
       @initialized = false
       @closed = false
 
@@ -67,10 +83,40 @@ module Arrow
       end
 
       def set_option(key : String, value : String) : Nil
+        FlightSqlDatabase.check_option(key, value)
         @mutex.write do
           raise Error.new(StatusCode::INVALID_STATE, "Database is closed") if @closed
           @options[key] = value
         end
+      end
+
+      # Rejects options that would otherwise be ignored silently.
+      protected def self.check_option(key : String, value : String) : Nil
+        return unless key.starts_with?("adbc.")
+        return if key.starts_with?(Options::FLIGHT_SQL_CALL_HEADER_PREF) || KNOWN_OPTIONS.includes?(key)
+        if key.in?("adbc.flight.sql.client_option.with_block", "adbc.flight.sql.rpc.with_cookie_middleware")
+          # Connecting always waits for the server, and cookies are never kept
+          return if Options.boolean(key, value) == key.ends_with?("block") || value == Options::OPTION_VALUE_DISABLED
+        end
+        raise Error.new(StatusCode::NOT_IMPLEMENTED, "Unknown database option #{key.inspect}")
+      end
+
+      private KNOWN_OPTIONS = {
+        Options::FLIGHT_SQL_AUTH_HEADER, Options::FLIGHT_SQL_TLS_ROOT_CERTS, Options::FLIGHT_SQL_TLS_SKIP_VERIFY,
+        Options::FLIGHT_SQL_TLS_OVERRIDE_HOSTNAME, Options::FLIGHT_SQL_MTLS_CERT_CHAIN,
+        Options::FLIGHT_SQL_MTLS_PRIVATE_KEY, Options::FLIGHT_SQL_AUTHORITY, Options::FLIGHT_SQL_MAX_MESSAGE_SIZE,
+        Options::FLIGHT_SQL_TIMEOUT_CONNECT, Options::FLIGHT_SQL_TIMEOUT_FETCH, Options::FLIGHT_SQL_TIMEOUT_QUERY,
+        Options::FLIGHT_SQL_TIMEOUT_UPDATE,
+      }
+
+      # Leaves the options out, which contain credentials.
+      def inspect(io : IO) : Nil
+        io << "#<" << self.class << '>'
+      end
+
+      # :ditto:
+      def pretty_print(pp : PrettyPrint) : Nil
+        pp.text(inspect)
       end
 
       def get_option(key : String) : String?
@@ -87,7 +133,12 @@ module Arrow
 
           @host, @port, @use_tls = parse_uri(uri_str)
           @auth_token = nil
+          @basic_login = nil
           @headers.clear
+          @tls_context = @use_tls ? build_tls_context : nil
+          @timeouts = FlightSqlConnection::TIMEOUT_OPTIONS.to_h { |key| {key, @options[key]?.try { |value| Options.seconds(key, value) }} }
+          @connect_timeout = @options[Options::FLIGHT_SQL_TIMEOUT_CONNECT]?.try { |value| Options.seconds(Options::FLIGHT_SQL_TIMEOUT_CONNECT, value) }
+          @max_message_bytes = message_size_option
 
           if tok = @options[Options::TOKEN]?
             @auth_token = tok unless tok.empty?
@@ -100,6 +151,10 @@ module Arrow
                 @headers["authorization"] = auth
               end
             end
+          end
+
+          if (user = @options[Options::USERNAME]?) && !@auth_token && !@headers.has_key?("authorization")
+            @basic_login = {user, @options[Options::PASSWORD]? || ""}
           end
 
           @options.each do |k, v|
@@ -115,19 +170,25 @@ module Arrow
 
       def connect(options : Hash(String, String) = {} of String => String) : FlightSqlConnection
         init! unless @mutex.read { @initialized }
-        host, port, use_tls, auth_token, headers = @mutex.read do
+        auth_token, headers, basic_login = @mutex.read do
           raise Error.new(StatusCode::INVALID_STATE, "Database is closed") if @closed
-          {@host, @port, @use_tls, @auth_token, @headers.dup}
+          {@auth_token, @headers.dup, @basic_login}
         end
 
         options.each do |k, v|
           case k
           when Options::TOKEN
-            auth_token = v unless v.empty?
+            unless v.empty?
+              headers.delete("authorization")
+              auth_token = v
+              basic_login = nil
+            end
           when Options::FLIGHT_SQL_AUTH_HEADER, Options::AUTHORIZATION
+            basic_login = nil
             if v.starts_with?("Bearer ") || v.starts_with?("bearer ")
               auth_token = v[7..]
             else
+              auth_token = nil
               headers["authorization"] = v
             end
           else
@@ -138,22 +199,73 @@ module Arrow
           end
         end
 
-        tls_ctx = use_tls ? OpenSSL::SSL::Context::Client.new : nil
         begin
-          client = Arrow::FlightSql::Client.connect(
-            host,
-            port,
-            pool: @pool,
-            tls_context: tls_ctx,
-            auth_token: auth_token,
-            headers: headers,
-          )
-          conn = FlightSqlConnection.new(self, client)
-          options.each { |k, v| conn.set_option(k, v) }
-          conn
+          client = Arrow::FlightSql::Client.new(open_transport(auth_token, headers), @pool)
+          begin
+            basic_login.try { |(user, password)| log_in(client.flight_client, user, password) }
+            conn = FlightSqlConnection.new(self, client, @timeouts)
+            options.each { |k, v| conn.set_option(k, v) unless transport_option?(k) }
+            conn
+          rescue ex
+            client.close
+            raise ex
+          end
         rescue ex
           raise Error.from_exception(ex)
         end
+      end
+
+      private def open_transport(auth_token : String?, headers : Hash(String, String)) : Arrow::Flight::FlightClient
+        max_message_bytes = @max_message_bytes
+        Arrow::Flight::FlightClient.connect(
+          @host,
+          @port,
+          tls_context: @tls_context,
+          auth_token: auth_token,
+          headers: headers,
+          connect_timeout: @connect_timeout || Arrow::Flight::FlightClient::DEFAULT_CONNECT_TIMEOUT,
+          max_message_bytes: max_message_bytes || Arrow::Flight::H2Grpc::DEFAULT_MAX_MESSAGE_BYTES,
+          max_decompressed_bytes: max_message_bytes || Arrow::Flight::H2Grpc::DEFAULT_MAX_DECOMPRESSED_BYTES,
+          tls_hostname: get_option(Options::FLIGHT_SQL_TLS_OVERRIDE_HOSTNAME).presence,
+          authority: get_option(Options::FLIGHT_SQL_AUTHORITY).presence,
+        )
+      end
+
+      # Exchanges user name and password for a token. A server that issues none gets them with every
+      # request.
+      private def log_in(client : Arrow::Flight::FlightClient, user : String, password : String) : Nil
+        begin
+          return if client.authenticate_basic_token?(user, password)
+        rescue ex : Arrow::Flight::RpcError
+          raise ex unless ex.code == FlightSqlConnection::GRPC_UNIMPLEMENTED
+        end
+        client.use_authorization("Basic #{Base64.strict_encode("#{user}:#{password}")}")
+      end
+
+      # Options that take effect while connecting, but are not state of the connection.
+      private def transport_option?(key : String) : Bool
+        key.in?(Options::TOKEN, Options::FLIGHT_SQL_AUTH_HEADER, Options::AUTHORIZATION) ||
+          key.starts_with?(Options::FLIGHT_SQL_CALL_HEADER_PREF)
+      end
+
+      private def build_tls_context : OpenSSL::SSL::Context::Client
+        Arrow::Flight::TlsContext.client(
+          root_certificates: @options[Options::FLIGHT_SQL_TLS_ROOT_CERTS]?.presence,
+          certificate_chain: @options[Options::FLIGHT_SQL_MTLS_CERT_CHAIN]?.presence,
+          private_key: @options[Options::FLIGHT_SQL_MTLS_PRIVATE_KEY]?.presence,
+          verify: !Options.boolean(Options::FLIGHT_SQL_TLS_SKIP_VERIFY, @options[Options::FLIGHT_SQL_TLS_SKIP_VERIFY]? || "false"),
+        )
+      rescue ex : OpenSSL::Error | ArgumentError
+        raise Error.new(StatusCode::INVALID_ARGUMENT, "Invalid TLS options: #{ex.message}", cause: ex)
+      end
+
+      private def message_size_option : Int32?
+        return nil unless value = @options[Options::FLIGHT_SQL_MAX_MESSAGE_SIZE]?.presence
+        bytes = value.to_i?
+        unless bytes && bytes > 0
+          raise Error.new(StatusCode::INVALID_ARGUMENT, "Option #{Options::FLIGHT_SQL_MAX_MESSAGE_SIZE} is not a size: #{value.inspect}")
+        end
+        bytes
       end
 
       def close : Nil
@@ -178,510 +290,16 @@ module Arrow
                     raise Error.new(StatusCode::INVALID_ARGUMENT, "Unsupported Flight SQL URI scheme: #{scheme.inspect}")
                   end
 
-        host = uri.host
+        host = uri.hostname
         unless host && !host.empty?
-          raise Error.new(StatusCode::INVALID_ARGUMENT, "Missing host in Flight SQL URI: #{raw.inspect}")
+          raise Error.new(StatusCode::INVALID_ARGUMENT, "Missing host in Flight SQL URI")
         end
         port = uri.port || (use_tls ? 443 : 8815)
+        raise Error.new(StatusCode::INVALID_ARGUMENT, "Port #{port} in Flight SQL URI is out of range") unless 1 <= port <= 65_535
         {host, port, use_tls}
-      rescue ex : URI::Error
-        raise Error.new(StatusCode::INVALID_ARGUMENT, "Invalid Flight SQL URI #{raw.inspect}: #{ex.message}")
-      end
-    end
-
-    # ADBC connection handle wrapping a live `Arrow::FlightSql::Client`.
-    class FlightSqlConnection < Connection
-      # Parent `FlightSqlDatabase` that opened this connection.
-      getter database : FlightSqlDatabase
-      # Underlying `Arrow::FlightSql::Client`.
-      getter client : Arrow::FlightSql::Client
-
-      @mutex = Sync::RWLock.new
-      @options = {} of String => String
-      @autocommit = true
-      @closed = Atomic(Bool).new(false)
-
-      # Creates a `FlightSqlConnection` backed by `database` and `client`.
-      def initialize(@database : FlightSqlDatabase, @client : Arrow::FlightSql::Client)
-      end
-
-      # Returns the `Arrow::MemoryPool` associated with `#client`.
-      def memory_pool : Arrow::MemoryPool
-        @client.pool
-      end
-
-      # Returns `true` when autocommit mode is enabled on this connection.
-      def autocommit? : Bool
-        @mutex.read { @autocommit }
-      end
-
-      def set_option(key : String, value : String) : Nil
-        ensure_open!
-        @mutex.write do
-          if key == Options::CONNECTION_AUTOCOMMIT
-            case value.strip.downcase
-            when "true", "1", "yes" then @autocommit = true
-            when "false", "0", "no" then @autocommit = false
-            else
-              raise Error.new(StatusCode::INVALID_ARGUMENT, "Invalid boolean option value #{value.inspect}")
-            end
-          end
-          @options[key] = value
-        end
-      end
-
-      # Returns the value of connection option `key`, or `nil` if unset.
-      def get_option(key : String) : String?
-        ensure_open!
-        @mutex.read { @options[key]? }
-      end
-
-      def new_statement : FlightSqlStatement
-        ensure_open!
-        FlightSqlStatement.new(self)
-      end
-
-      # Fetches server and driver capability metadata via Flight SQL `GetSqlInfo`.
-      def get_info(info_codes : Array(UInt32)? = nil) : Arrow::BatchStream
-        ensure_open!
-        begin
-          sql_info = @client.get_sql_info
-          info_map = {
-            InfoCode::VENDOR_NAME          => sql_info[Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_NAME]? || "FlightSQL",
-            InfoCode::VENDOR_VERSION       => sql_info[Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_VERSION]? || "",
-            InfoCode::VENDOR_ARROW_VERSION => sql_info[Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_ARROW_VERSION]? || "15.0.0",
-            InfoCode::VENDOR_SQL           => sql_info[Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_SQL]? || "true",
-            InfoCode::VENDOR_SUBSTRAIT     => sql_info[Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_SUBSTRAIT]? || "false",
-            InfoCode::DRIVER_NAME          => "arrow-adbc-flight-sql",
-            InfoCode::DRIVER_VERSION       => VERSION,
-            InfoCode::DRIVER_ARROW_VERSION => "15.0.0",
-            InfoCode::DRIVER_ADBC_VERSION  => ADBC_VERSION_1_1_0.to_s,
-          }
-          MetadataCodec.build_info_stream(info_map, info_codes, memory_pool)
-        rescue ex
-          raise Error.from_exception(ex)
-        end
-      end
-
-      # Fetches the catalog/schema/table/column hierarchy via Flight SQL metadata RPCs.
-      def get_objects(
-        depth : ObjectDepth = ObjectDepth::All,
-        catalog : String? = nil,
-        db_schema : String? = nil,
-        table_name : String? = nil,
-        table_types : Array(String)? = nil,
-        column_name : String? = nil,
-      ) : Arrow::BatchStream
-        ensure_open!
-        begin
-          raw_catalogs = @client.get_catalogs
-          filtered_cats = raw_catalogs.select do |c|
-            catalog.nil? || SqlUtils.sql_like_match?(c, catalog)
-          end
-
-          if depth.catalogs?
-            objs = filtered_cats.map { |c| CatalogObject.new(c, nil) }
-            return MetadataCodec.build_objects_stream(objs, memory_pool)
-          end
-
-          raw_schemas = @client.get_db_schemas(nil, db_schema)
-          schemas_by_cat = Hash(String, Array(String)).new { |h, k| h[k] = [] of String }
-          raw_schemas.each do |(c, s)|
-            next unless filtered_cats.includes?(c)
-            schemas_by_cat[c] << s unless schemas_by_cat[c].includes?(s)
-          end
-
-          if depth.db_schemas?
-            objs = filtered_cats.map do |c|
-              schs = schemas_by_cat[c].map { |s| SchemaObject.new(s, nil) }
-              CatalogObject.new(c, schs)
-            end
-            return MetadataCodec.build_objects_stream(objs, memory_pool)
-          end
-
-          tables_with_schemas = fetch_tables_remote(
-            catalog: nil,
-            db_schema_pattern: db_schema,
-            table_name_pattern: table_name,
-            table_types: table_types || [] of String,
-            include_schema: depth.all?,
-          )
-
-          tables_by_key = Hash({String, String}, Array(TableObject)).new { |h, k| h[k] = [] of TableObject }
-          tables_with_schemas.each do |(c, s, t, ttype, sch)|
-            next unless filtered_cats.includes?(c)
-            cols : Array(ColumnObject)? = nil
-            if depth.all?
-              col_list = [] of ColumnObject
-              if s_obj = sch
-                s_obj.fields.each_with_index do |f, idx|
-                  if pat = column_name
-                    next unless SqlUtils.sql_like_match?(f.name, pat)
-                  end
-                  col_list << ColumnObject.new(
-                    name: f.name,
-                    ordinal_position: idx + 1,
-                    xdbc_type_name: f.data_type.to_s,
-                    remarks: nil,
-                  )
-                end
-              end
-              cols = col_list
-            end
-            tables_by_key[{c, s}] << TableObject.new(t, ttype, cols)
-          end
-
-          objs = filtered_cats.map do |c|
-            schs = schemas_by_cat[c].map do |s|
-              SchemaObject.new(s, tables_by_key[{c, s}])
-            end
-            CatalogObject.new(c, schs)
-          end
-          MetadataCodec.build_objects_stream(objs, memory_pool)
-        rescue ex
-          raise Error.from_exception(ex)
-        end
-      end
-
-      def get_table_types : Arrow::BatchStream
-        ensure_open!
-        begin
-          types = @client.get_table_types
-          MetadataCodec.build_table_types_stream(types, memory_pool)
-        rescue ex
-          raise Error.from_exception(ex)
-        end
-      end
-
-      def get_table_schema(catalog : String?, db_schema : String?, table_name : String) : Arrow::Schema
-        ensure_open!
-        begin
-          matches = fetch_tables_remote(
-            catalog: (catalog && !catalog.empty?) ? catalog : nil,
-            db_schema_pattern: (db_schema && !db_schema.empty?) ? db_schema : nil,
-            table_name_pattern: table_name,
-            table_types: [] of String,
-            include_schema: true,
-          )
-          matches.each do |(c, s, t, _ttype, sch)|
-            next unless t == table_name
-            if catalog && !catalog.empty? && c != catalog
-              next
-            end
-            if db_schema && !db_schema.empty? && s != db_schema
-              next
-            end
-            return sch if sch
-          end
-          raise Error.new(
-            StatusCode::NOT_FOUND,
-            "Table #{SqlUtils.format_table_ref(catalog, db_schema, table_name).inspect} not found on Flight SQL server"
-          )
-        rescue ex
-          raise Error.from_exception(ex)
-        end
-      end
-
-      def close : Nil
-        return if @closed.swap(true)
-        @client.close
-      end
-
-      # Returns `true` if this connection has been closed.
-      def closed? : Bool
-        @closed.get
-      end
-
-      private def ensure_open! : Nil
-        raise Error.new(StatusCode::INVALID_STATE, "FlightSqlConnection is closed") if @closed.get
-      end
-
-      private def fetch_tables_remote(
-        catalog : String?,
-        db_schema_pattern : String?,
-        table_name_pattern : String?,
-        table_types : Array(String),
-        include_schema : Bool,
-      ) : Array({String, String, String, String, Arrow::Schema?})
-        cmd = Arrow::FlightSql::CommandGetTables.new(
-          catalog: catalog,
-          db_schema_filter_pattern: db_schema_pattern,
-          table_name_filter_pattern: table_name_pattern,
-          table_types: table_types,
-          include_schema: include_schema,
-        )
-        packed = Arrow::FlightSql::ProtobufAny.pack(
-          Arrow::FlightSql::TYPE_URL_COMMAND_GET_TABLES,
-          cmd.to_protobuf
-        )
-        desc = Arrow::Flight::FlightDescriptor.new(
-          Arrow::Flight::DescriptorType::Cmd,
-          packed,
-          [] of String
-        )
-        info = @client.flight_client.get_flight_info(desc)
-        known_schema = info.schema_bytes.empty? ? nil : Arrow::Flight::WireCodec.decode_schema(info.schema_bytes)
-
-        results = [] of {String, String, String, String, Arrow::Schema?}
-        info.endpoints.each do |ep|
-          stream = @client.flight_client.do_get(ep.ticket, memory_pool, known_schema: known_schema)
-          stream.each_batch do |batch|
-            begin
-              cat_col = batch["catalog_name"].as(Arrow::Utf8ViewArray)
-              sch_col = batch["db_schema_name"].as(Arrow::Utf8ViewArray)
-              tbl_col = batch["table_name"].as(Arrow::Utf8ViewArray)
-              typ_col = batch["table_type"].as(Arrow::Utf8ViewArray)
-              schema_col = include_schema && batch.schema.index_of?("table_schema") ? batch["table_schema"] : nil
-
-              batch.row_count.times do |i|
-                decoded_schema : Arrow::Schema? = nil
-                if sc = schema_col
-                  unless sc.null?(i)
-                    raw_bytes = case sc
-                                when Arrow::BinaryViewArray then sc.raw_bytes(i)
-                                when Arrow::Utf8ViewArray   then sc.raw_bytes(i)
-                                else                             nil
-                                end
-                    if rb = raw_bytes
-                      decoded_schema = Arrow::Flight::WireCodec.decode_schema(rb) unless rb.empty?
-                    end
-                  end
-                end
-                results << {
-                  cat_col[i] || "",
-                  sch_col[i] || "",
-                  tbl_col[i] || "",
-                  typ_col[i] || "TABLE",
-                  decoded_schema,
-                }
-              end
-            ensure
-              batch.release
-            end
-          end
-        end
-        results
-      end
-    end
-
-    # ADBC statement handle executing queries, prepared statements, and `DoPut` ingest
-    # over an Arrow Flight SQL connection.
-    class FlightSqlStatement < Statement
-      # Parent `FlightSqlConnection`.
-      getter connection : FlightSqlConnection
-
-      @mutex = Sync::Mutex.new
-      @options = {} of String => String
-      @sql_query : String? = nil
-      @prepared : Arrow::FlightSql::Client::PreparedStatement? = nil
-      @bound_batch : Arrow::RecordBatch? = nil
-      @bound_stream : Arrow::BatchStream? = nil
-      @closed = Atomic(Bool).new(false)
-
-      # Creates a `FlightSqlStatement` bound to `connection`.
-      def initialize(@connection : FlightSqlConnection)
-      end
-
-      # Returns the `Arrow::MemoryPool` from `#connection`.
-      def memory_pool : Arrow::MemoryPool
-        @connection.memory_pool
-      end
-
-      def sql_query=(sql : String) : Nil
-        ensure_open!
-        old_prep : Arrow::FlightSql::Client::PreparedStatement? = nil
-        @mutex.synchronize do
-          @sql_query = sql
-          old_prep = @prepared
-          @prepared = nil
-        end
-        old_prep.try { |p| p.close rescue nil }
-      end
-
-      def set_option(key : String, value : String) : Nil
-        ensure_open!
-        if key == Options::INGEST_MODE
-          IngestMode.parse(value)
-        end
-        @mutex.synchronize { @options[key] = value }
-      end
-
-      # Returns the value of statement option `key`, or `nil` if unset.
-      def get_option(key : String) : String?
-        ensure_open!
-        @mutex.synchronize { @options[key]? }
-      end
-
-      def prepare : Arrow::Schema?
-        ensure_open!
-        sql = @mutex.synchronize { @sql_query }
-        raise Error.new(StatusCode::INVALID_STATE, "No SQL query set on statement") unless sql
-
-        begin
-          prep = @connection.client.prepare(sql)
-          old_prep : Arrow::FlightSql::Client::PreparedStatement? = nil
-          @mutex.synchronize do
-            old_prep = @prepared
-            @prepared = prep
-          end
-          old_prep.try { |p| p.close rescue nil }
-          prep.dataset_schema
-        rescue ex
-          raise Error.from_exception(ex)
-        end
-      end
-
-      # Returns the bound-parameter `Arrow::Schema` for a prepared statement.
-      def parameter_schema : Arrow::Schema
-        ensure_open!
-        prep = @mutex.synchronize { @prepared }
-        if p = prep
-          return p.parameter_schema || Arrow::Schema.new([] of Arrow::Field)
-        end
-        raise Error.new(StatusCode::INVALID_STATE, "Statement must be prepared before querying parameter_schema")
-      end
-
-      def bind(batch : Arrow::RecordBatch) : Nil
-        ensure_open!
-        retained = batch.retain
-        old_batch : Arrow::RecordBatch? = nil
-        old_stream : Arrow::BatchStream? = nil
-        @mutex.synchronize do
-          old_batch = @bound_batch
-          old_stream = @bound_stream
-          @bound_batch = retained
-          @bound_stream = nil
-        end
-        old_batch.try(&.release)
-        old_stream.try(&.close)
-      end
-
-      def bind_stream(stream : Arrow::BatchStream) : Nil
-        ensure_open!
-        old_batch : Arrow::RecordBatch? = nil
-        old_stream : Arrow::BatchStream? = nil
-        @mutex.synchronize do
-          old_batch = @bound_batch
-          old_stream = @bound_stream
-          @bound_batch = nil
-          @bound_stream = stream
-        end
-        old_batch.try(&.release)
-        old_stream.try(&.close)
-      end
-
-      def execute_query : ExecuteResult
-        ensure_open!
-        target_table = @mutex.synchronize { @options[Options::INGEST_TARGET_TABLE]? }
-        sql = @mutex.synchronize { @sql_query }
-
-        if target_table && !target_table.empty? && sql.nil?
-          rows = execute_ingest(target_table)
-          return ExecuteResult.new(Arrow::SingleBatchStream.new(Arrow::Schema.new([] of Arrow::Field), nil), rows)
-        end
-
-        prep = @mutex.synchronize { @prepared }
-        bound_batch = @mutex.synchronize { @bound_batch.try(&.retain) }
-
-        begin
-          if p = prep
-            if bb = bound_batch
-              p.set_parameters(bb, @connection.memory_pool)
-            end
-            schema, batches = p.execute
-            return ExecuteResult.new(Arrow::ArrayBatchStream.new(schema, batches), -1_i64)
-          end
-
-          raise Error.new(StatusCode::INVALID_STATE, "No SQL query set on statement") unless sql
-
-          effective_sql = if bb = bound_batch
-                            SqlUtils.count_placeholders(sql) > 0 ? SqlUtils.substitute_parameters(sql, bb, 0) : sql
-                          else
-                            sql
-                          end
-
-          _info, stream = @connection.client.execute_stream(effective_sql)
-          ExecuteResult.new(stream, -1_i64)
-        rescue ex
-          raise Error.from_exception(ex)
-        ensure
-          bound_batch.try(&.release)
-        end
-      end
-
-      def execute_update : Int64
-        ensure_open!
-        target_table = @mutex.synchronize { @options[Options::INGEST_TARGET_TABLE]? }
-        if target_table && !target_table.empty?
-          return execute_ingest(target_table)
-        end
-
-        res = execute_query
-        rows = 0_i64
-        res.each_batch do |b|
-          begin
-            rows += b.row_count.to_i64
-          ensure
-            b.release
-          end
-        end
-        rows
-      end
-
-      def close : Nil
-        return if @closed.swap(true)
-        old_prep : Arrow::FlightSql::Client::PreparedStatement? = nil
-        old_batch : Arrow::RecordBatch? = nil
-        old_stream : Arrow::BatchStream? = nil
-        @mutex.synchronize do
-          old_prep = @prepared
-          old_batch = @bound_batch
-          old_stream = @bound_stream
-          @prepared = nil
-          @bound_batch = nil
-          @bound_stream = nil
-        end
-        old_prep.try { |p| p.close rescue nil }
-        old_batch.try(&.release)
-        old_stream.try(&.close)
-      end
-
-      private def ensure_open! : Nil
-        raise Error.new(StatusCode::INVALID_STATE, "Statement is closed") if @closed.get || @connection.closed?
-      end
-
-      private def execute_ingest(target_table : String) : Int64
-        bound_batch, bound_stream = @mutex.synchronize do
-          b = @bound_batch
-          st = @bound_stream
-          @bound_batch = nil
-          @bound_stream = nil
-          {b, st}
-        end
-
-        batches = [] of Arrow::RecordBatch
-        begin
-          schema : Arrow::Schema
-          if b = bound_batch
-            schema = b.schema
-            batches << b
-          elsif st = bound_stream
-            schema = st.schema
-            batches = st.collect_batches
-          else
-            raise Error.new(StatusCode::INVALID_STATE, "No data bound for Flight SQL ingestion")
-          end
-
-          total_rows = batches.sum(&.row_count).to_i64
-          stream = Arrow::ArrayBatchStream.new(schema, batches.dup)
-          batches.clear # stream now owns batches
-          desc = Arrow::Flight::FlightDescriptor.for_path([target_table])
-          @connection.client.flight_client.do_put(desc, stream, @connection.memory_pool)
-          total_rows
-        rescue ex
-          batches.each(&.release)
-          raise Error.from_exception(ex)
-        end
+      rescue ex : URI::Error | OverflowError
+        # Without the URI, which may contain a password
+        raise Error.new(StatusCode::INVALID_ARGUMENT, "Invalid Flight SQL URI: #{ex.message}")
       end
     end
   end
